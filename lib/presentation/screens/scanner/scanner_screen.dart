@@ -1,6 +1,7 @@
 ﻿import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 
 import '../../../core/theme/cyberpunk_theme.dart';
@@ -32,8 +33,7 @@ class ScannerScreen extends ConsumerWidget {
           if (scan.isScanning)
             IconButton(
               tooltip: 'Stop scan',
-              onPressed: () =>
-                  ref.read(scanNotifierProvider.notifier).reset(),
+              onPressed: () => ref.read(scanNotifierProvider.notifier).reset(),
               icon: const Icon(
                 Icons.stop_circle_outlined,
                 color: CyberpunkColors.danger,
@@ -59,9 +59,30 @@ class ScannerScreen extends ConsumerWidget {
               deviceCount: scan.devices.length,
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            child: _RadarWidget(active: scan.isScanning),
+          // Hide the radar once the scan is complete so the device list gets
+          // the full available height. AnimatedSize collapses smoothly.
+          AnimatedSize(
+            duration: const Duration(milliseconds: 400),
+            curve: Curves.easeOut,
+            child:
+                (scan.status == ScanStatus.done ||
+                    scan.status == ScanStatus.error)
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: _RadarWidget(active: scan.isScanning),
+                  ),
+          ),
+          // When the radar is hidden, add a small top gap so the button
+          // doesn't sit flush against the network info bar above.
+          AnimatedSize(
+            duration: const Duration(milliseconds: 400),
+            curve: Curves.easeOut,
+            child:
+                (scan.status == ScanStatus.done ||
+                    scan.status == ScanStatus.error)
+                ? const SizedBox(height: 20)
+                : const SizedBox.shrink(),
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -69,10 +90,20 @@ class ScannerScreen extends ConsumerWidget {
               scan: scan,
               onStart: () =>
                   ref.read(scanNotifierProvider.notifier).startScan(),
-              onReset: () =>
-                  ref.read(scanNotifierProvider.notifier).reset(),
+              onReset: () => ref.read(scanNotifierProvider.notifier).reset(),
             ),
           ).animate().fadeIn(delay: 100.ms),
+          // Small bottom gap below the button when radar is hidden, so the
+          // button doesn't sit flush against the device list.
+          AnimatedSize(
+            duration: const Duration(milliseconds: 400),
+            curve: Curves.easeOut,
+            child:
+                (scan.status == ScanStatus.done ||
+                    scan.status == ScanStatus.error)
+                ? const SizedBox(height: 16)
+                : const SizedBox.shrink(),
+          ),
           AnimatedSize(
             duration: const Duration(milliseconds: 250),
             child: scan.isScanning
@@ -88,9 +119,8 @@ class ScannerScreen extends ConsumerWidget {
                         const SizedBox(height: 6),
                         Text(
                           '${scan.devices.length} device${scan.devices.length == 1 ? "" : "s"} found  ·  probing subnet…',
-                          style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                                color: CyberpunkColors.textSecondary,
-                              ),
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(color: CyberpunkColors.textSecondary),
                         ),
                       ],
                     ),
@@ -105,20 +135,24 @@ class ScannerScreen extends ConsumerWidget {
                 decoration: BoxDecoration(
                   color: CyberpunkColors.danger.withAlpha(20),
                   borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: CyberpunkColors.danger.withAlpha(80)),
+                  border: Border.all(
+                    color: CyberpunkColors.danger.withAlpha(80),
+                  ),
                 ),
                 child: Row(
                   children: [
-                    const Icon(Icons.error_outline,
-                        color: CyberpunkColors.danger, size: 14),
+                    const Icon(
+                      Icons.error_outline,
+                      color: CyberpunkColors.danger,
+                      size: 14,
+                    ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         scan.error!,
-                        style: Theme.of(context)
-                            .textTheme
-                            .labelSmall
-                            ?.copyWith(color: CyberpunkColors.danger),
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: CyberpunkColors.danger,
+                        ),
                       ),
                     ),
                   ],
@@ -162,28 +196,34 @@ class _NetworkInfoBar extends StatelessWidget {
       ),
       child: Row(
         children: [
-          const Icon(Icons.wifi, size: 14, color: CyberpunkColors.textSecondary),
+          const Icon(
+            Icons.wifi,
+            size: 14,
+            color: CyberpunkColors.textSecondary,
+          ),
           const SizedBox(width: 8),
           Expanded(
-            child: Text(label,
-                style: Theme.of(context).textTheme.labelMedium,
-                overflow: TextOverflow.ellipsis),
+            child: Text(
+              label,
+              style: Theme.of(context).textTheme.labelMedium,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
           if (deviceCount > 0)
             Container(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               decoration: BoxDecoration(
                 color: CyberpunkColors.primary.withAlpha(30),
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(
-                    color: CyberpunkColors.primary.withAlpha(80)),
+                  color: CyberpunkColors.primary.withAlpha(80),
+                ),
               ),
               child: Text(
                 '$deviceCount hosts',
                 style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: CyberpunkColors.primary,
-                    ),
+                  color: CyberpunkColors.primary,
+                ),
               ),
             ),
         ],
@@ -211,13 +251,19 @@ class _ScanButton extends StatelessWidget {
     return SizedBox(
       width: double.infinity,
       child: ElevatedButton.icon(
-        onPressed: scan.isScanning ? null : isDone ? onReset : onStart,
-        icon: Icon(isDone ? Icons.refresh : Icons.radar, size: 18),
-        label: Text(scan.isScanning
-            ? 'SCANNING…'
+        onPressed: scan.isScanning
+            ? null
             : isDone
-                ? 'SCAN AGAIN'
-                : 'START LAN SCAN'),
+            ? onReset
+            : onStart,
+        icon: Icon(isDone ? Icons.refresh : Icons.radar, size: 18),
+        label: Text(
+          scan.isScanning
+              ? 'SCANNING…'
+              : isDone
+              ? 'SCAN AGAIN'
+              : 'START LAN SCAN',
+        ),
         style: ElevatedButton.styleFrom(
           padding: const EdgeInsets.symmetric(vertical: 16),
           textStyle: const TextStyle(
@@ -246,14 +292,18 @@ class _DeviceList extends StatelessWidget {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.devices_other_outlined,
-                size: 48,
-                color: CyberpunkColors.textSecondary.withAlpha(100)),
+            Icon(
+              Icons.devices_other_outlined,
+              size: 48,
+              color: CyberpunkColors.textSecondary.withAlpha(100),
+            ),
             const SizedBox(height: 16),
-            Text('No devices found yet',
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: CyberpunkColors.textSecondary,
-                    )),
+            Text(
+              'No devices found yet',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: CyberpunkColors.textSecondary,
+              ),
+            ),
             const SizedBox(height: 6),
             Text(
               'Press START LAN SCAN to discover\ndevices on your network',
@@ -289,115 +339,128 @@ class _DeviceCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final typeColor = _colorForType(device.deviceType);
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: CyberpunkColors.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: CyberpunkColors.border),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: typeColor.withAlpha(25),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: typeColor.withAlpha(80)),
+    return GestureDetector(
+      onTap: () => context.push('/scan/device', extra: device),
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: CyberpunkColors.surface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: CyberpunkColors.border),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: typeColor.withAlpha(25),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: typeColor.withAlpha(80)),
+              ),
+              child: Icon(
+                _iconForType(device.deviceType),
+                color: typeColor,
+                size: 20,
+              ),
             ),
-            child: Icon(_iconForType(device.deviceType),
-                color: typeColor, size: 20),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  device.ip,
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: CyberpunkColors.textPrimary,
-                        fontFamily: 'JetBrainsMono',
-                        fontSize: 13,
-                      ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  device.hostname ?? device.mac,
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: CyberpunkColors.textSecondary,
-                        fontFamily:
-                            device.hostname != null ? 'Inter' : 'JetBrainsMono',
-                        fontSize: 11,
-                      ),
-                  overflow: TextOverflow.ellipsis,
-                ),
-                if (device.vendor != null) ...[
-                  const SizedBox(height: 2),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                   Text(
-                    device.vendor!,
+                    device.ip,
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      color: CyberpunkColors.textPrimary,
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 13,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    device.hostname ?? '—',
                     style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: CyberpunkColors.textSecondary.withAlpha(160),
-                          fontSize: 10,
-                        ),
+                      color: CyberpunkColors.textSecondary,
+                      fontSize: 11,
+                    ),
                     overflow: TextOverflow.ellipsis,
                   ),
-                ],
-              ],
-            ),
-          ),
-          Container(
-            padding:
-                const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-            decoration: BoxDecoration(
-              color: typeColor.withAlpha(20),
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: Text(
-              _labelForType(device.deviceType),
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: typeColor,
-                    fontSize: 9,
-                    letterSpacing: 0.5,
+                  const SizedBox(height: 2),
+                  Text(
+                    device.mac.isNotEmpty ? device.mac : '—',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: CyberpunkColors.textSecondary.withAlpha(160),
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 10,
+                    ),
                   ),
+                  if (device.vendor != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      device.vendor!,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: CyberpunkColors.textSecondary.withAlpha(120),
+                        fontSize: 10,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ],
+              ),
             ),
-          ),
-        ],
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: typeColor.withAlpha(20),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                _labelForType(device.deviceType),
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: typeColor,
+                  fontSize: 9,
+                  letterSpacing: 0.5,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 
   IconData _iconForType(DeviceType type) => switch (type) {
-        DeviceType.router => Icons.router,
-        DeviceType.phone => Icons.smartphone,
-        DeviceType.computer => Icons.computer,
-        DeviceType.printer => Icons.print,
-        DeviceType.iot => Icons.memory,
-        DeviceType.smartTv => Icons.tv,
-        DeviceType.unknown => Icons.device_unknown,
-      };
+    DeviceType.router => Icons.router,
+    DeviceType.phone => Icons.smartphone,
+    DeviceType.computer => Icons.computer,
+    DeviceType.printer => Icons.print,
+    DeviceType.iot => Icons.memory,
+    DeviceType.smartTv => Icons.tv,
+    DeviceType.unknown => Icons.device_unknown,
+  };
 
   Color _colorForType(DeviceType type) => switch (type) {
-        DeviceType.router => CyberpunkColors.primary,
-        DeviceType.phone => CyberpunkColors.secondary,
-        DeviceType.computer => CyberpunkColors.textPrimary,
-        DeviceType.printer => CyberpunkColors.warning,
-        DeviceType.iot => CyberpunkColors.primary,
-        DeviceType.smartTv => CyberpunkColors.secondary,
-        DeviceType.unknown => CyberpunkColors.textSecondary,
-      };
+    DeviceType.router => CyberpunkColors.primary,
+    DeviceType.phone => CyberpunkColors.secondary,
+    DeviceType.computer => CyberpunkColors.textPrimary,
+    DeviceType.printer => CyberpunkColors.warning,
+    DeviceType.iot => CyberpunkColors.primary,
+    DeviceType.smartTv => CyberpunkColors.secondary,
+    DeviceType.unknown => CyberpunkColors.textSecondary,
+  };
 
   String _labelForType(DeviceType type) => switch (type) {
-        DeviceType.router => 'ROUTER',
-        DeviceType.phone => 'PHONE',
-        DeviceType.computer => 'PC',
-        DeviceType.printer => 'PRINTER',
-        DeviceType.iot => 'IOT',
-        DeviceType.smartTv => 'TV',
-        DeviceType.unknown => 'UNKNOWN',
-      };
+    DeviceType.router => 'ROUTER',
+    DeviceType.phone => 'PHONE',
+    DeviceType.computer => 'PC',
+    DeviceType.printer => 'PRINTER',
+    DeviceType.iot => 'IOT',
+    DeviceType.smartTv => 'TV',
+    DeviceType.unknown => 'UNKNOWN',
+  };
 }
 
 // ─── Radar widget ───────────────────────────────────────────────────────────────
@@ -419,20 +482,22 @@ class _RadarWidget extends StatelessWidget {
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               border: Border.all(
-                  color: CyberpunkColors.primary.withAlpha(30), width: 1),
+                color: CyberpunkColors.primary.withAlpha(30),
+                width: 1,
+              ),
             ),
           ),
         Container(
-          width: 180,
-          height: 180,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: CyberpunkColors.primary.withAlpha(active ? 90 : 50),
-              width: active ? 2 : 1.5,
-            ),
-          ),
-        )
+              width: 180,
+              height: 180,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: CyberpunkColors.primary.withAlpha(active ? 90 : 50),
+                  width: active ? 2 : 1.5,
+                ),
+              ),
+            )
             .animate(onPlay: (c) => c.repeat())
             .scale(
               begin: const Offset(0.4, 0.4),
@@ -460,7 +525,7 @@ class _RadarWidget extends StatelessWidget {
                       color: CyberpunkColors.primary.withAlpha(120),
                       blurRadius: 12,
                       spreadRadius: 2,
-                    )
+                    ),
                   ]
                 : null,
           ),
@@ -481,10 +546,16 @@ class _CrosshairPainter extends CustomPainter {
     final paint = Paint()
       ..color = CyberpunkColors.primary.withAlpha(40)
       ..strokeWidth = 0.8;
-    canvas.drawLine(Offset(size.width / 2, 0),
-        Offset(size.width / 2, size.height), paint);
-    canvas.drawLine(Offset(0, size.height / 2),
-        Offset(size.width, size.height / 2), paint);
+    canvas.drawLine(
+      Offset(size.width / 2, 0),
+      Offset(size.width / 2, size.height),
+      paint,
+    );
+    canvas.drawLine(
+      Offset(0, size.height / 2),
+      Offset(size.width, size.height / 2),
+      paint,
+    );
   }
 
   @override

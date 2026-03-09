@@ -13,6 +13,9 @@ abstract interface class IDeviceRepository {
   /// Returns the device matching [mac], or null if not yet seen.
   Future<Device?> findByMac(String mac);
 
+  /// Returns the device with the given database [id], or null if not found.
+  Future<Device?> findById(int id);
+
   /// Inserts or updates a device record. Returns the row id.
   Future<int> upsert(Device device);
 
@@ -21,4 +24,10 @@ abstract interface class IDeviceRepository {
 
   /// Updates only the [Device.lastSeen] timestamp without touching other fields.
   Future<void> updateLastSeen(int id, DateTime timestamp);
+
+  /// Reactive count of all stored devices. Emits whenever a row is inserted or deleted.
+  Stream<int> watchCount();
+
+  /// Appends a scan-result log entry for [deviceId] (e.g. after a LAN scan upsert).
+  Future<void> logScanResult(int deviceId, String scanType);
 }

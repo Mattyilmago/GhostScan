@@ -36,19 +36,55 @@ class DeviceRepositoryImpl implements IDeviceRepository {
     return row == null ? null : _toEntity(row);
   }
 
+  Future<Device?> _findByIp(String ip) async {
+    final row = await (_db.select(
+      _db.devices,
+    )..where((t) => t.ip.equals(ip))).getSingleOrNull();
+    return row == null ? null : _toEntity(row);
+  }
+
+  @override
+  Future<Device?> findById(int id) async {
+    final row = await (_db.select(
+      _db.devices,
+    )..where((t) => t.id.equals(id))).getSingleOrNull();
+    return row == null ? null : _toEntity(row);
+  }
+
   // ── Writes ────────────────────────────────────────────────────────────────
 
   @override
+  /// Returns true for MACs that carry no real information: empty string or the
+  /// legacy `ff:ff:ff:xx:xx:xx` placeholder that older code versions generated.
+  static bool _isStubMac(String mac) =>
+      mac.isEmpty || mac.toLowerCase().startsWith('ff:ff:ff:');
+
   Future<int> upsert(Device device) async {
-    final existing = await findByMac(device.mac);
+    // Primary key: real MAC (if known) or IP (if MAC is still a stub/unknown).
+    // IMPORTANT fallback: if a device was previously stored with mac='' (or
+    // an old fake MAC) and we now have a real MAC, findByMac may return null
+    // but the IP row already exists. The _findByIp fallback prevents a
+    // duplicate insert.
+    Device? existing = _isStubMac(device.mac)
+        ? await _findByIp(device.ip)
+        : await findByMac(device.mac);
+    existing ??= await _findByIp(
+      device.ip,
+    ); // final fallback: avoids duplicates
 
     if (existing != null) {
       // Update mutable fields; preserve firstSeen and id.
+      // Overwrite mac if the stored value is a stub (empty or old fake MAC)
+      // and the incoming value is a real MAC.
       await (_db.update(
         _db.devices,
-      )..where((t) => t.id.equals(existing.id))).write(
+      )..where((t) => t.id.equals(existing!.id))).write(
         DevicesCompanion(
           ip: Value(device.ip),
+          // Replace stub/fake MAC with a real one; never erase a known real MAC.
+          mac: _isStubMac(existing.mac) && !_isStubMac(device.mac)
+              ? Value(device.mac.toLowerCase())
+              : const Value.absent(),
           hostname: Value(device.hostname),
           vendor: Value(device.vendor),
           deviceType: Value(device.deviceType.name),
@@ -87,6 +123,27 @@ class DeviceRepositoryImpl implements IDeviceRepository {
     await (_db.update(_db.devices)..where((t) => t.id.equals(id))).write(
       DevicesCompanion(lastSeen: Value(timestamp)),
     );
+  }
+
+  @override
+  Stream<int> watchCount() {
+    final col = _db.devices.id.count();
+    return (_db.selectOnly(
+      _db.devices,
+    )..addColumns([col])).watchSingleOrNull().map((row) => row?.read(col) ?? 0);
+  }
+
+  @override
+  Future<void> logScanResult(int deviceId, String scanType) async {
+    await _db
+        .into(_db.scanResults)
+        .insert(
+          ScanResultsCompanion.insert(
+            deviceId: deviceId,
+            timestamp: DateTime.now(),
+            scanType: scanType,
+          ),
+        );
   }
 
   // ── Mapping ───────────────────────────────────────────────────────────────

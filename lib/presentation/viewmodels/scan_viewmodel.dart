@@ -94,10 +94,18 @@ class ScanNotifier extends StateNotifier<ScanState> {
     await _sub?.cancel();
     _sub = _useCase.execute().listen(
       (device) {
-        state = state.copyWith(
-          devices: [...state.devices, device],
-          scanned: state.scanned + 1,
-        );
+        // Replace an existing entry with the same IP (silent pass may update
+        // MAC for a previously MAC-less device) or append a new one.
+        final list = [...state.devices];
+        final idx = list.indexWhere((d) => d.ip == device.ip);
+        if (idx >= 0) {
+          list[idx] = device;
+        } else {
+          list.add(device);
+        }
+        // Keep the list sorted numerically by IP address for a tidy display.
+        list.sort((a, b) => _ipToInt(a.ip).compareTo(_ipToInt(b.ip)));
+        state = state.copyWith(devices: list, scanned: state.scanned + 1);
       },
       onDone: () {
         state = state.copyWith(status: ScanStatus.done);
@@ -106,6 +114,17 @@ class ScanNotifier extends StateNotifier<ScanState> {
         state = state.copyWith(status: ScanStatus.error, error: e.toString());
       },
     );
+  }
+
+  /// Converts a dotted-decimal IPv4 string to a 32-bit integer for numeric
+  /// sorting (e.g. "192.168.1.10" → 0xC0A8010A).
+  static int _ipToInt(String ip) {
+    final p = ip.split('.');
+    if (p.length != 4) return 0;
+    return ((int.tryParse(p[0]) ?? 0) << 24) |
+        ((int.tryParse(p[1]) ?? 0) << 16) |
+        ((int.tryParse(p[2]) ?? 0) << 8) |
+        (int.tryParse(p[3]) ?? 0);
   }
 
   void reset() {

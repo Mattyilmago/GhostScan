@@ -3,6 +3,8 @@ import 'package:go_router/go_router.dart';
 
 import '../../presentation/screens/dashboard/dashboard_screen.dart';
 import '../../presentation/screens/scanner/scanner_screen.dart';
+import '../../presentation/screens/scanner/device_detail_screen.dart';
+import '../../domain/entities/device.dart';
 import '../../presentation/screens/analyze/analyze_screen.dart';
 import '../../presentation/screens/threats/threats_screen.dart';
 import '../../presentation/screens/tools/tools_screen.dart';
@@ -45,6 +47,15 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/scan',
                 builder: (context, state) => const ScannerScreen(),
+                routes: [
+                  GoRoute(
+                    path: 'device',
+                    builder: (context, state) {
+                      final device = state.extra as Device;
+                      return DeviceDetailScreen(device: device);
+                    },
+                  ),
+                ],
               ),
             ],
           ),

@@ -4,6 +4,7 @@ import 'package:flutter_animate/flutter_animate.dart';
 
 import '../../../core/theme/cyberpunk_theme.dart';
 import '../../../services/root/root_service.dart';
+import '../../providers/dashboard_providers.dart';
 
 class DashboardScreen extends ConsumerWidget {
   const DashboardScreen({super.key});
@@ -11,6 +12,9 @@ class DashboardScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isRooted = ref.watch(isRootedProvider);
+    final deviceCount = ref.watch(deviceCountProvider);
+    final portCount = ref.watch(portCountProvider);
+    final alertCount = ref.watch(alertCountProvider);
 
     return Scaffold(
       backgroundColor: CyberpunkColors.background,
@@ -85,21 +89,33 @@ class DashboardScreen extends ConsumerWidget {
                   children: [
                     _StatCard(
                       label: 'DEVICES',
-                      value: '—',
+                      value: deviceCount.when(
+                        data: (c) => '$c',
+                        loading: () => '…',
+                        error: (_, _) => '—',
+                      ),
                       icon: Icons.devices,
                       color: CyberpunkColors.primary,
                     ),
                     const SizedBox(width: 10),
                     _StatCard(
                       label: 'PORTS',
-                      value: '—',
+                      value: portCount.when(
+                        data: (c) => '$c',
+                        loading: () => '…',
+                        error: (_, _) => '—',
+                      ),
                       icon: Icons.lan_outlined,
                       color: CyberpunkColors.secondary,
                     ),
                     const SizedBox(width: 10),
                     _StatCard(
                       label: 'THREATS',
-                      value: '—',
+                      value: alertCount.when(
+                        data: (c) => '$c',
+                        loading: () => '…',
+                        error: (_, _) => '—',
+                      ),
                       icon: Icons.warning_amber_rounded,
                       color: CyberpunkColors.danger,
                     ),
