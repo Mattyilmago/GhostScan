@@ -1,0 +1,108 @@
+﻿name: GhostScan
+description: "GhostScan — Android Cybersecurity Network Analyzer"
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.11.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+
+  # --- State Management ---
+  flutter_riverpod: ^2.6.1
+  riverpod_annotation: ^2.3.5
+
+  # --- Navigation ---
+  go_router: ^14.6.3
+
+  # --- Database ---
+  drift: ^2.22.1
+  drift_flutter: ^0.2.4
+  sqlite3_flutter_libs: ^0.5.4
+  shared_preferences: ^2.3.5
+  path_provider: ^2.1.5
+
+  # --- Networking & Scanning ---
+  network_info_plus: ^6.1.0
+  wifi_scan: ^0.4.1
+  dart_ping: ^9.0.1
+  dio: ^5.7.0
+  flutter_blue_plus: ^1.35.5
+  multicast_dns: ^0.3.2+3
+  process_run: ^1.2.1
+
+  # --- UI & Visualization ---
+  fl_chart: ^0.69.0
+  flutter_animate: ^4.5.0
+
+  # --- Permissions & Services ---
+  permission_handler: ^11.3.1
+  flutter_local_notifications: ^18.0.1
+
+  # --- Utilities ---
+  freezed_annotation: ^2.4.4
+  json_annotation: ^4.9.0
+  get_it: ^8.0.3
+  injectable: ^2.5.0
+  intl: ^0.20.1
+  logger: ^2.5.0
+  share_plus: ^10.1.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  build_runner: ^2.4.14
+  drift_dev: ^2.22.1
+  freezed: ^2.5.7
+  json_serializable: ^6.9.2
+  injectable_generator: ^2.7.0
+  riverpod_generator: ^2.4.3
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/fonts/
+    - assets/data/
+
+  # ─────────────────────────────────────────────────────────────
+  # FONTS: scarica le TTF e mettile in assets/fonts/
+  #
+  # JetBrains Mono → https://fonts.google.com/specimen/JetBrains+Mono
+  #   File (cartella "static"):
+  #     JetBrainsMono-Regular.ttf, JetBrainsMono-Medium.ttf
+  #     JetBrainsMono-Bold.ttf,    JetBrainsMono-Italic.ttf
+  #
+  # Inter → https://fonts.google.com/specimen/Inter
+  #   File (cartella "static"):
+  #     Inter-Regular.ttf, Inter-Medium.ttf
+  #     Inter-SemiBold.ttf, Inter-Bold.ttf
+  #
+  # Dopo aver messo i file, decommenta la sezione fonts:
+  # ─────────────────────────────────────────────────────────────
+
+  # fonts:
+  #   - family: JetBrainsMono
+  #     fonts:
+  #       - asset: assets/fonts/JetBrainsMono-Regular.ttf
+  #       - asset: assets/fonts/JetBrainsMono-Medium.ttf
+  #         weight: 500
+  #       - asset: assets/fonts/JetBrainsMono-Bold.ttf
+  #         weight: 700
+  #       - asset: assets/fonts/JetBrainsMono-Italic.ttf
+  #         style: italic
+  #   - family: Inter
+  #     fonts:
+  #       - asset: assets/fonts/Inter-Regular.ttf
+  #       - asset: assets/fonts/Inter-Medium.ttf
+  #         weight: 500
+  #       - asset: assets/fonts/Inter-SemiBold.ttf
+  #         weight: 600
+  #       - asset: assets/fonts/Inter-Bold.ttf
+  #         weight: 700

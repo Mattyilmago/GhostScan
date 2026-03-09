@@ -1,0 +1,36 @@
+{
+    // Flutter SDK path
+    "dart.flutterSdkPath": "C:\\flutter",
+    // Always use the emulator defined in launch.json
+    "dart.flutterRunAdditionalArgs": [
+        "--verbose"
+    ],
+    // Show errors inline in the editor (Error Lens)
+    "errorLens.enabled": true,
+    "errorLens.followCursor": "allLines",
+    // Dart/Flutter formatting
+    "editor.formatOnSave": true,
+    "[dart]": {
+        "editor.defaultFormatter": "Dart-Code.dart-code",
+        "editor.formatOnSave": true,
+        "editor.selectionHighlight": false,
+        "editor.suggest.snippetsPreventQuickSuggestions": false,
+        "editor.suggestSelection": "first",
+        "editor.tabCompletion": "onlySnippets",
+        "editor.wordBasedSuggestions": "off"
+    },
+    // Hide generated files from explorer
+    "files.exclude": {
+        "**/.dart_tool": true,
+        "**/.idea": true,
+        "**/*.iml": false,
+        "**/build": false
+    },
+    // Dart analysis
+    "dart.analysisServerFolding": true,
+    "dart.devToolsLocation": "beside",
+    "dart.openDevTools": "flutter",
+    // Hot reload on save
+    "dart.flutterHotReloadOnSave": "always",
+    "dart.flutterHotRestartOnSave": false
+}

@@ -1,0 +1,130 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Flutter: Get Packages",
+            "type": "shell",
+            "command": "C:\\flutter\\bin\\flutter.bat",
+            "args": [
+                "pub",
+                "get"
+            ],
+            "group": "build",
+            "presentation": {
+                "reveal": "silent",
+                "panel": "shared"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Flutter: Clean",
+            "type": "shell",
+            "command": "C:\\flutter\\bin\\flutter.bat",
+            "args": [
+                "clean"
+            ],
+            "group": "build",
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared"
+            }
+        },
+        {
+            "label": "Flutter: Build Runner (once)",
+            "type": "shell",
+            "command": "C:\\flutter\\bin\\flutter.bat",
+            "args": [
+                "pub",
+                "run",
+                "build_runner",
+                "build",
+                "--delete-conflicting-outputs"
+            ],
+            "group": "build",
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared"
+            }
+        },
+        {
+            "label": "Flutter: Build Runner (watch)",
+            "type": "shell",
+            "command": "C:\\flutter\\bin\\flutter.bat",
+            "args": [
+                "pub",
+                "run",
+                "build_runner",
+                "watch",
+                "--delete-conflicting-outputs"
+            ],
+            "isBackground": true,
+            "group": "build",
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            }
+        },
+        {
+            "label": "Launch Emulator: Pixel7_API34",
+            "type": "shell",
+            "command": "powershell",
+            "args": [
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}\\.vscode\\launch_emulator.ps1"
+            ],
+            "group": "none",
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Boot Emulator + Get Packages",
+            "dependsOn": [
+                "Launch Emulator: Pixel7_API34",
+                "Flutter: Get Packages"
+            ],
+            "dependsOrder": "sequence",
+            "group": "none",
+            "problemMatcher": []
+        },
+        {
+            "label": "Connect Phone via WiFi",
+            "type": "shell",
+            "command": "powershell",
+            "args": [
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}\\.vscode\\connect_phone_wifi.ps1"
+            ],
+            "group": "none",
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Kill Flutter Processes",
+            "type": "shell",
+            "command": "powershell",
+            "args": [
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Get-Process | Where-Object { $_.Name -in @('dart','dartvm','flutter','flutter_tools') } | Stop-Process -Force -ErrorAction SilentlyContinue; Get-Process java -ErrorAction SilentlyContinue | Where-Object { $_.Parent -and $_.Parent.Name -like '*gradle*' } | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Host 'Flutter processes killed.'"
+            ],
+            "group": "none",
+            "presentation": {
+                "reveal": "silent",
+                "panel": "shared",
+                "close": true
+            },
+            "problemMatcher": []
+        }
+    ]
+}

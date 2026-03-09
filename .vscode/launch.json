@@ -1,0 +1,54 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "GhostScan (debug)",
+      "request": "launch",
+      "type": "dart",
+      "flutterMode": "debug",
+      "deviceId": "emulator-5554",
+      "program": "lib/main.dart",
+      "args": [
+        "--dart-define=FLUTTER_ENV=dev"
+      ],
+      "preLaunchTask": "Boot Emulator + Get Packages"
+    },
+    {
+      "name": "GhostScan on Phone (debug)",
+      "request": "launch",
+      "type": "dart",
+      "flutterMode": "debug",
+      "program": "lib/main.dart",
+      "args": [
+        "--dart-define=FLUTTER_ENV=dev"
+      ],
+      "preLaunchTask": "Connect Phone via WiFi"
+    },
+    {
+      "name": "GhostScan on Phone (fast — già connesso)",
+      "request": "launch",
+      "type": "dart",
+      "flutterMode": "debug",
+      "program": "lib/main.dart",
+      "args": [
+        "--dart-define=FLUTTER_ENV=dev"
+      ]
+    },
+    {
+      "name": "GhostScan (profile)",
+      "request": "launch",
+      "type": "dart",
+      "flutterMode": "profile",
+      "deviceId": "emulator-5554",
+      "program": "lib/main.dart"
+    },
+    {
+      "name": "GhostScan (release)",
+      "request": "launch",
+      "type": "dart",
+      "flutterMode": "release",
+      "deviceId": "emulator-5554",
+      "program": "lib/main.dart"
+    }
+  ]
+}

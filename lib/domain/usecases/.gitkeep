@@ -1,0 +1,15 @@
+/// Use cases will be added here starting from Phase 2.
+///
+/// Each use case is a single class with a single public method (call / execute).
+/// Example structure (Phase 2+):
+///
+///   scan/
+///     scan_lan_usecase.dart       — discovers all devices on the subnet
+///     classify_device_usecase.dart — assigns DeviceType from ports + vendor
+///   ports/
+///     port_scan_usecase.dart      — probes a port range on a target IP
+///   tools/
+///     ping_usecase.dart           — continuous ICMP ping stream
+///     traceroute_usecase.dart     — TTL-based hop discovery stream
+///   wifi/
+///     wifi_scan_usecase.dart      — scans nearby access points
