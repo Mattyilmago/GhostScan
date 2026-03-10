@@ -14,8 +14,9 @@ void main() async {
   // A 3-second timeout guards against SharedPreferences hanging on cold start.
   bool onboardingComplete = false;
   try {
-    onboardingComplete = await PermissionService.isOnboardingComplete()
-        .timeout(const Duration(seconds: 3));
+    onboardingComplete = await PermissionService.isOnboardingComplete().timeout(
+      const Duration(seconds: 3),
+    );
   } catch (_) {
     // On failure/timeout default to showing onboarding.
   }
