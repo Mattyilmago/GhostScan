@@ -63,6 +63,28 @@ dev_dependencies:
   json_serializable: ^6.9.2
   injectable_generator: ^2.7.0
   riverpod_generator: ^2.4.3
+  flutter_launcher_icons: ^0.14.3
+  flutter_native_splash: ^2.4.5
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/icon/GhostScan_Icon.png"
+  min_sdk_android: 21
+
+flutter_native_splash:
+  color: "#0A0E1A"
+  image: assets/icon/GhostScan_Icon.png
+  color_dark: "#0A0E1A"
+  image_dark: assets/icon/GhostScan_Icon.png
+  android_12:
+    color: "#0A0E1A"
+    icon_background_color: "#0A0E1A"
+    color_dark: "#0A0E1A"
+    icon_background_color_dark: "#0A0E1A"
+  android: true
+  ios: false
+  web: false
 
 flutter:
   uses-material-design: true
@@ -70,6 +92,7 @@ flutter:
   assets:
     - assets/fonts/
     - assets/data/
+    - assets/icon/
 
   # ─────────────────────────────────────────────────────────────
   # FONTS: scarica le TTF e mettile in assets/fonts/

@@ -11,7 +11,14 @@ void main() async {
   // Check if the permission onboarding has been completed before.
   // The result is injected into the router provider so it can set
   // the correct initial route without an async gap.
-  final onboardingComplete = await PermissionService.isOnboardingComplete();
+  // A 3-second timeout guards against SharedPreferences hanging on cold start.
+  bool onboardingComplete = false;
+  try {
+    onboardingComplete = await PermissionService.isOnboardingComplete()
+        .timeout(const Duration(seconds: 3));
+  } catch (_) {
+    // On failure/timeout default to showing onboarding.
+  }
 
   runApp(
     ProviderScope(
