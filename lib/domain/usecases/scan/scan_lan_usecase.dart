@@ -1,15 +1,29 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:logger/logger.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 
 import '../../entities/device.dart';
 import '../../repositories/i_device_repository.dart';
 import '../../../data/local/oui_repository.dart';
+import '../../../services/arp/native_arp_service.dart';
+import '../../../services/root/root_service.dart';
+import '../../../services/vpn/vpn_bridge.dart';
 import 'classify_device_usecase.dart';
 
 /// Discovers all devices on the current WiFi subnet and emits each one as
 /// soon as it is found.
+///
+/// **Dual-mode: root vs no-root**
+///
+/// With root ([suPath] != null): reads the system ARP/neighbour table via
+/// `su -c "ip neigh show"` and `su -c "cat /proc/net/arp"`, bypassing the
+/// per-app network namespace isolation introduced in Android 10.  This gives
+/// real MAC addresses for every discovered device.
+///
+/// Without root: falls back to the TCP-stimulate strategy below.
 ///
 /// **Strategy (no root required):**
 ///
@@ -28,9 +42,8 @@ import 'classify_device_usecase.dart';
 ///   sleeping phones / consoles can take up to 2 500 ms.
 ///
 /// Phase 3 — Read neighbour table, emit ARP-discovered devices
-///   `ip neigh show` (iproute2) is more complete than /proc/net/arp on
-///   Android 10+ because it is not subject to the per-namespace read
-///   restriction some OEMs impose on /proc.  We merge both sources.
+///   With root: reads via `su` → full system namespace, real MACs.
+///   Without root: `ip neigh show` runs in app namespace (Android 10+ blind).
 ///
 /// Phase 4 — TCP full probe on remaining IPs
 ///   Ports probed in parallel per IP, timeout 350 ms each.
@@ -43,11 +56,26 @@ class ScanLanUseCase {
   ScanLanUseCase({
     required OuiRepository ouiRepository,
     required IDeviceRepository deviceRepository,
+    String? suPath,
+    bool vpnReady = false,
   }) : _oui = ouiRepository,
-       _devices = deviceRepository;
+       _devices = deviceRepository,
+       _suPath = suPath,
+       _vpnReady = vpnReady;
 
   final OuiRepository _oui;
   final IDeviceRepository _devices;
+
+  /// Path to the `su` binary (e.g. `/system/xbin/su`), or null if not rooted.
+  /// When non-null, ARP table reads are performed via root for real MAC data.
+  final String? _suPath;
+
+  /// Whether the user has granted VPN permission for this session.
+  /// When true, [GhostVpnService] is started after Phase 4 to run SSDP
+  /// discovery and attempt ARP reads from the VPN execution context.
+  final bool _vpnReady;
+
+  static final _log = Logger(printer: SimplePrinter(colors: false));
 
   // Port used for the initial ARP warm-up (single port, all IPs in parallel).
   static const _warmPort = 80;
@@ -114,37 +142,80 @@ class ScanLanUseCase {
       ipSet = {for (var i = 1; i <= hostCount; i++) _intToIp(networkInt + i)};
     }
 
-    // ── Phase 1: ARP warm-up ──────────────────────────────────────────────
-    // Snapshot what the kernel already knows (router, ADB-PC, etc.).
-    final preArp = await _readArpTable();
-
-    // Fire ONE TCP connect to port 80 for every IP simultaneously.
-    // Goal: trigger 254 ARP broadcasts in parallel with zero wait per IP.
-    // 254 sockets × 1 port = 254 FDs — safely below Android's ~1024 limit.
-    // We do not care about the TCP result here; ARP is the side-effect.
-    await Future.wait(ipSet.map((ip) => _tryPort(ip, _warmPort, timeout: 150)));
-
-    // ── Phase 2: ARP settle ───────────────────────────────────────────────
-    // Most devices reply in < 300 ms; sleeping phones / consoles / IoT can
-    // take up to 2 500 ms.  We wait generously so the first scan always
-    // discovers every device (not just on warm-cache runs).
-    await Future.delayed(const Duration(milliseconds: 2500));
-    if (sink.isClosed) return;
-
-    // ── Phase 3: Read neighbour table, emit ARP-discovered devices ────────
-    final arp1 = await _readArpTable();
-    final arp = {...preArp, ...arp1}; // arp1 is more recent — it wins
-
     final semaphore = _Semaphore(_concurrency);
     final emittedMacs = <String, String>{};
-    final arpFound = arp.keys.where(ipSet.contains).toSet();
 
-    await Future.wait(
-      arpFound.map(
-        (ip) =>
-            semaphore.run(() => _buildAndEmit(ip, arp[ip]!, sink, emittedMacs)),
-      ),
-    );
+    // ── Phase 1: ARP warm-up (UDP + TCP) ─────────────────────────────────
+    // Snapshot what the kernel already knows (router, ADB-PC, etc.).
+    final preArp = await _readArpTable();
+    _log.d('[LAN] preArp: ${preArp.length} entries → $preArp');
+
+    // Method A: UDP datagram to every IP (fire & ignore).
+    // A UDP send is handed to the kernel synchronously; the kernel MUST resolve
+    // the destination MAC via ARP before it can transmit the datagram.
+    // Unlike TCP, there is no connect handshake and no FD hold-time — all 254
+    // datagrams are passed to the kernel in microseconds, triggering 254 ARP
+    // broadcasts in one shot.  This is the approach used by Fing-like tools.
+    try {
+      final udpSock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      final dummy = Uint8List(1);
+      for (final ip in ipSet) {
+        try {
+          udpSock.send(dummy, InternetAddress(ip), 65533);
+        } catch (_) {}
+      }
+      udpSock.close();
+      _log.d('[LAN] UDP warm-up sent to ${ipSet.length} IPs');
+    } catch (e) {
+      _log.w('[LAN] UDP warm-up failed: $e — falling back to TCP only');
+    }
+
+    // Method B: TCP connect to port 80 — belt-and-suspenders for hosts that
+    // filter UDP datagrams at the network level.
+    await Future.wait(ipSet.map((ip) => _tryPort(ip, _warmPort, timeout: 150)));
+    _log.d('[LAN] TCP warm-up complete');
+
+    // ── Phase 2+3: Poll ARP table during settle ───────────────────────────
+    // Instead of a single read after 2 500 ms, poll every 400 ms.
+    //
+    // On OEM builds (Realme, Xiaomi, OPPO, OnePlus) that do NOT enforce the
+    // per-app network namespace isolation introduced in AOSP Android 10,
+    // /proc/net/arp is world-readable and ARP entries typically appear within
+    // 200–400 ms of the warm-up.  Polling lets us emit those devices
+    // immediately rather than forcing the full 2 500 ms wait.
+    //
+    // On strict devices (Pixel, Samsung with full AOSP isolation) every poll
+    // returns {} — no harm done, work falls through to Phase 4 TCP probe.
+    const pollInterval = Duration(milliseconds: 400);
+    const maxWait = Duration(milliseconds: 2500);
+    var waited = Duration.zero;
+    final arpAccum = <String, String>{...preArp};
+
+    while (waited < maxWait) {
+      await Future.delayed(pollInterval);
+      waited += pollInterval;
+      if (sink.isClosed) return;
+
+      final snapshot = await _readArpTable();
+      _log.d(
+        '[LAN] poll ${waited.inMilliseconds}ms: ${snapshot.length} ARP entries → $snapshot',
+      );
+      arpAccum.addAll(snapshot); // accumulate across polls
+
+      final fresh = snapshot.keys
+          .where((ip) => ipSet.contains(ip) && !emittedMacs.containsKey(ip))
+          .toList();
+      if (fresh.isNotEmpty) {
+        await Future.wait(
+          fresh.map(
+            (ip) => semaphore.run(
+              () => _buildAndEmit(ip, snapshot[ip]!, sink, emittedMacs),
+            ),
+          ),
+        );
+      }
+    }
+    if (sink.isClosed) return;
 
     // ── Phase 4: TCP full-probe on ARP-silent IPs ─────────────────────────
     // Covers devices that block ARP but still serve TCP (rare on home LANs).
@@ -153,6 +224,7 @@ class ScanLanUseCase {
     final remaining = ipSet
         .where((ip) => !emittedMacs.containsKey(ip))
         .toList();
+    _log.d('[LAN] Phase4: probing ${remaining.length} remaining IPs via TCP');
     final aliveIps = <String>{};
     await Future.wait(
       remaining.map(
@@ -161,22 +233,62 @@ class ScanLanUseCase {
         }),
       ),
     );
+    _log.d('[LAN] Phase4: ${aliveIps.length} alive IPs found → $aliveIps');
 
     if (aliveIps.isNotEmpty) {
       await Future.delayed(const Duration(milliseconds: 800));
       if (sink.isClosed) return;
       final arp2 = await _readArpTable();
+      // Try native ioctl(SIOCGARP) on confirmed-alive IPs.
+      // Works on Android 10+ where SELinux blocks /proc/net/arp file reads
+      // but permits socket-level ioctl for untrusted_app.
+      final nativeMacs2 = await NativeArpService.queryMacs(aliveIps);
+      _log.d(
+        '[LAN] Phase4 native ARP: ${nativeMacs2.length} entries → $nativeMacs2',
+      );
+      final merged2 = {...arp2, ...nativeMacs2};
+      _log.d(
+        '[LAN] Phase4 post-wait ARP: ${merged2.length} entries → $merged2',
+      );
       final tcpFound = <String>{
         ...aliveIps,
-        ...arp2.keys.where(ipSet.contains),
+        ...merged2.keys.where(ipSet.contains),
       }.where((ip) => !emittedMacs.containsKey(ip));
       await Future.wait(
         tcpFound.map(
           (ip) => semaphore.run(
-            () => _buildAndEmit(ip, arp2[ip] ?? '', sink, emittedMacs),
+            () => _buildAndEmit(ip, merged2[ip] ?? '', sink, emittedMacs),
           ),
         ),
       );
+    }
+
+    // ── Phase VPN: SSDP enrichment via GhostVpnService ──────────────────
+    // Started in parallel with Phase 5 (which waits 8 s anyway).
+    // The VPN service broadcasts SSDP M-SEARCH on the LAN and collects
+    // unicast replies that contain a SERVER string identifying the device
+    // model/OS.  Routers, Windows PCs, smart TVs and any UPnP-capable device
+    // will reply.  Results are applied as hostname overrides on already-emitted
+    // devices that had no hostname from reverse DNS.
+    final ssdpData = <String, String>{}; // IP → SSDP SERVER string
+    final netbiosData = <String, String>{}; // IP → "PCNAME (WORKGROUP)"
+    final mdnsData = <String, String>{}; // IP → "DeviceName [service]"
+    if (_vpnReady) {
+      final parts = localIp.split('.');
+      final subnet = '${parts[0]}.${parts[1]}.${parts[2]}.0';
+      // Include ALL discovered IPs (ARP phases + TCP phase), not just the
+      // TCP-alive subset, so devices found via ARP in Phase 2/3 also get
+      // SSDP/NetBIOS/mDNS enrichment.
+      final vpnSub = VpnBridge.startScan(
+        subnet: subnet,
+        aliveIps: {...aliveIps, ...emittedMacs.keys}.toList(),
+      );
+      vpnSub.listen((r) {
+        if (r.type == VpnResultType.ssdp) ssdpData.addAll(r.data);
+        if (r.type == VpnResultType.netbios) netbiosData.addAll(r.data);
+        if (r.type == VpnResultType.mdns) mdnsData.addAll(r.data);
+      }, onError: (_) {});
+      _log.d('[LAN] VPN SSDP+NetBIOS+mDNS started (concurrent with Phase 5).');
     }
 
     // ── Phase 5: Silent pass (+8 s) ───────────────────────────────────────
@@ -205,23 +317,86 @@ class ScanLanUseCase {
     }
 
     final arp3 = await _readArpTable();
+    // Retry native ioctl for MAC-less entries on the silent pass.
+    final nativeMacs3 = await NativeArpService.queryMacs(macless);
+    _log.d(
+      '[LAN] Phase5 native ARP: ${nativeMacs3.length} entries → $nativeMacs3',
+    );
+    final merged3 = {...arp3, ...nativeMacs3};
 
     for (final ip in macless) {
-      final mac = arp3[ip] ?? '';
+      final mac = merged3[ip] ?? '';
       if (mac.isEmpty) continue;
       await _buildAndEmit(ip, mac, sink, emittedMacs);
     }
 
-    final newIps = arp3.keys
+    final newIps = merged3.keys
         .where((ip) => ipSet.contains(ip) && !emittedMacs.containsKey(ip))
         .toList();
     await Future.wait(
       newIps.map(
         (ip) => semaphore.run(
-          () => _buildAndEmit(ip, arp3[ip] ?? '', sink, emittedMacs),
+          () => _buildAndEmit(ip, merged3[ip] ?? '', sink, emittedMacs),
         ),
       ),
     );
+
+    // ── Phase VPN post-settle: apply SSDP + NetBIOS + mDNS enrichment ──────
+    // Merge all VPN discovery data into a single enrichment pass per IP.
+    final allVpnIps = {...ssdpData.keys, ...netbiosData.keys, ...mdnsData.keys};
+    if (allVpnIps.isNotEmpty) {
+      _log.d(
+        '[LAN] VPN enrichment: ssdp=${ssdpData.length} '
+        'netbios=${netbiosData.length} mdns=${mdnsData.length}',
+      );
+      for (final ip in allVpnIps) {
+        if (!ipSet.contains(ip)) continue;
+        final existingMac = emittedMacs[ip];
+        if (existingMac == null) continue;
+        final existing = await _devices.findByIp(ip);
+        if (existing == null) continue;
+
+        // Hostname priority: NetBIOS > mDNS > SSDP
+        String? hostnameOverride;
+        if (existing.hostname == null) {
+          final nb = netbiosData[ip];
+          final md = mdnsData[ip];
+          final ss = ssdpData[ip];
+          if (nb != null) {
+            hostnameOverride = nb.split(' ').first;
+          } else if (md != null) {
+            hostnameOverride = md.split(' [').first;
+          } else if (ss != null) {
+            hostnameOverride = _ssdpLabel(ss);
+          }
+        }
+
+        await _buildAndEmit(
+          ip,
+          existingMac,
+          sink,
+          emittedMacs,
+          hostnameOverride: hostnameOverride,
+          ssdpInfoOverride: ssdpData[ip],
+          netbiosInfoOverride: netbiosData[ip],
+          mdnsInfoOverride: mdnsData[ip],
+        );
+      }
+    }
+  }
+
+  /// Extracts a short human-readable label from an SSDP SERVER header.
+  /// e.g. "Linux/5.4 UPnP/1.0 MiniUPnPd/2.1" → "MiniUPnPd/2.1"
+  ///      "Windows/10 UPnP/1.0"               → "Windows/10"
+  static String _ssdpLabel(String server) {
+    // Try to find the last meaningful token (product/version).
+    final parts = server.trim().split(' ');
+    final interesting = parts.lastWhere(
+      (p) => !p.startsWith('UPnP/') && p.contains('/'),
+      orElse: () => parts.first,
+    );
+    // Return only the product name, drop the version if it's just numbers.
+    return interesting.split('/').first;
   }
 
   static int _ipToInt(String ip) {
@@ -243,11 +418,15 @@ class ScanLanUseCase {
     String ip,
     String mac,
     StreamController<Device> sink,
-    Map<String, String> emittedMacs,
-  ) async {
+    Map<String, String> emittedMacs, {
+    String? hostnameOverride,
+    String? ssdpInfoOverride,
+    String? netbiosInfoOverride,
+    String? mdnsInfoOverride,
+  }) async {
     if (sink.isClosed) return;
     final vendor = mac.isNotEmpty ? await _oui.lookup(mac) : null;
-    final hostname = await _resolveHostname(ip);
+    final hostname = hostnameOverride ?? await _resolveHostname(ip);
     final now = DateTime.now();
 
     final device = Device(
@@ -256,9 +435,19 @@ class ScanLanUseCase {
       mac: mac,
       hostname: hostname,
       vendor: vendor,
-      deviceType: classifyDevice(vendor: vendor, hostname: hostname),
+      deviceType: classifyDevice(
+        vendor: vendor,
+        hostname: hostname,
+        ip: ip,
+        ssdpInfo: ssdpInfoOverride,
+        netbiosInfo: netbiosInfoOverride,
+        mdnsInfo: mdnsInfoOverride,
+      ),
       firstSeen: now,
       lastSeen: now,
+      ssdpInfo: ssdpInfoOverride,
+      netbiosInfo: netbiosInfoOverride,
+      mdnsInfo: mdnsInfoOverride,
     );
 
     final savedId = await _devices.upsert(device);
@@ -306,19 +495,19 @@ class ScanLanUseCase {
 
   /// Returns the current ARP / neighbour table as an IP → MAC map.
   ///
-  /// Two complementary sources are queried and merged:
+  /// When [_suPath] is set (rooted device), delegates to [RootService] which
+  /// runs `ip neigh show` and `cat /proc/net/arp` via `su`, reading from the
+  /// system network namespace — the only way to get real MACs on Android 10+.
   ///
-  /// 1. `/proc/net/arp` — classic Linux pseudo-file, works on Android ≤ 9 and
-  ///    on many Android 10+ devices.
+  /// Without root, falls back to the unprivileged sources:
+  /// 1. `/proc/net/arp` — works on Android ≤ 9 and some Android 10+ devices.
+  /// 2. `ip neigh show` — covers entries in STALE/DELAY/PROBE states.
   ///
-  /// 2. `ip neigh show` — the iproute2 neighbour table command. On Android 10+
-  ///    some OEMs restrict direct `/proc/net` reads for unprivileged apps, but
-  ///    the system `ip` binary always has full visibility. It also surfaces
-  ///    entries in STALE / DELAY / PROBE states that `/proc/net/arp` may hide.
-  ///
-  /// Results from both sources are merged; `ip neigh` wins on conflicts
-  /// (it tends to be more up-to-date).
-  static Future<Map<String, String>> _readArpTable() async {
+  /// Results from both unprivileged sources are merged; `ip neigh` wins.
+  Future<Map<String, String>> _readArpTable() async {
+    if (_suPath != null) {
+      return RootService.readArpTableAsRoot(_suPath);
+    }
     final proc = await _readProcNetArp();
     final neigh = await _readIpNeigh();
     // Merge: proc is the base, neigh overrides (more authoritative on Android 10+).
@@ -345,7 +534,7 @@ class ScanLanUseCase {
   }
 
   /// Runs `ip neigh show` and parses the output.
-  /// Output format per line: "<ip> dev <iface> lladdr <mac> <STATE>"
+  /// Output format per line: "`<ip>` dev `<iface>` lladdr `<mac>` `<STATE>`"
   static Future<Map<String, String>> _readIpNeigh() async {
     try {
       final result = await Process.run('/system/bin/ip', [

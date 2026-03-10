@@ -5,9 +5,9 @@ import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../../core/theme/cyberpunk_theme.dart';
+import '../../../core/theme/device_type_theme.dart';
 import '../../../data/repositories/device_repository_impl.dart';
 import '../../../domain/entities/device.dart';
-import '../../../domain/entities/device_type.dart';
 
 class DeviceDetailScreen extends ConsumerWidget {
   const DeviceDetailScreen({super.key, required this.device});
@@ -18,7 +18,7 @@ class DeviceDetailScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final typeColor = _typeColor(device.deviceType);
+    final typeColor = DeviceTypeTheme.colorFor(device.deviceType);
     final shortName = device.hostname?.split('.').first ?? device.ip;
 
     return Scaffold(
@@ -38,6 +38,16 @@ class DeviceDetailScreen extends ConsumerWidget {
             // ── Header ──────────────────────────────────────────────────────
             _buildHeader(context, typeColor),
             const SizedBox(height: 16),
+
+            // ── VPN discovery enrichment ──────────────────────────────────────
+            if (device.ssdpInfo != null ||
+                device.netbiosInfo != null ||
+                device.mdnsInfo != null) ...[
+              _sectionLabel(context, 'VPN DISCOVERY'),
+              const SizedBox(height: 8),
+              _VpnDiscoveryCard(device: device),
+              const SizedBox(height: 16),
+            ],
 
             // ── Device info ─────────────────────────────────────────────────
             _sectionLabel(context, 'DEVICE INFO'),
@@ -101,7 +111,7 @@ class DeviceDetailScreen extends ConsumerWidget {
               border: Border.all(color: typeColor.withAlpha(100)),
             ),
             child: Icon(
-              _typeIcon(device.deviceType),
+              DeviceTypeTheme.iconFor(device.deviceType),
               color: typeColor,
               size: 28,
             ),
@@ -265,26 +275,252 @@ class DeviceDetailScreen extends ConsumerWidget {
       ),
     ),
   );
+}
 
-  static Color _typeColor(DeviceType type) => switch (type) {
-    DeviceType.router => CyberpunkColors.primary,
-    DeviceType.phone => CyberpunkColors.secondary,
-    DeviceType.computer => CyberpunkColors.warning,
-    DeviceType.printer => const Color(0xFF9C27B0),
-    DeviceType.iot => CyberpunkColors.danger,
-    DeviceType.smartTv => const Color(0xFF00BCD4),
-    DeviceType.unknown => CyberpunkColors.textSecondary,
-  };
+// ── VPN discovery card (SSDP + NetBIOS + mDNS) ───────────────────────────────
 
-  static IconData _typeIcon(DeviceType type) => switch (type) {
-    DeviceType.router => Icons.router,
-    DeviceType.phone => Icons.smartphone,
-    DeviceType.computer => Icons.computer,
-    DeviceType.printer => Icons.print,
-    DeviceType.iot => Icons.memory,
-    DeviceType.smartTv => Icons.tv,
-    DeviceType.unknown => Icons.device_unknown,
-  };
+class _VpnDiscoveryCard extends StatelessWidget {
+  const _VpnDiscoveryCard({required this.device});
+
+  final Device device;
+
+  /// Splits the raw SSDP SERVER string into a (os, product, upnpVersion) record.
+  static ({String? os, String? product, String? upnpVersion}) _parseSsdp(
+    String raw,
+  ) {
+    final tokens = raw.split(RegExp(r'[,\s]+'));
+    String? os;
+    String? upnpVersion;
+    String? product;
+    for (final token in tokens) {
+      if (token.isEmpty) continue;
+      if (token.startsWith('UPnP/')) {
+        upnpVersion = token;
+      } else if (os == null &&
+          (token.startsWith('Linux') ||
+              token.startsWith('Windows') ||
+              token.startsWith('Darwin') ||
+              token.startsWith('FreeBSD'))) {
+        os = token;
+      } else if (product == null && token.contains('/')) {
+        product = token;
+      }
+    }
+    product ??= tokens.lastWhere((t) => t.contains('/'), orElse: () => '');
+    if (product == os || product == upnpVersion) product = null;
+    return (
+      os: os,
+      product: product?.isNotEmpty == true ? product : null,
+      upnpVersion: upnpVersion,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = CyberpunkColors.primary;
+    final ssdp = device.ssdpInfo;
+    final netbios = device.netbiosInfo;
+    final mdns = device.mdnsInfo;
+
+    // Build protocol badge label
+    final protocols = [
+      if (ssdp != null) 'SSDP',
+      if (netbios != null) 'NetBIOS',
+      if (mdns != null) 'mDNS',
+    ].join(' + ');
+
+    return Container(
+      decoration: BoxDecoration(
+        color: CyberpunkColors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: accent.withAlpha(80)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // ── Badge row ──────────────────────────────────────────────────
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: BoxDecoration(
+              color: accent.withAlpha(18),
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(9),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.vpn_lock, size: 14, color: accent),
+                const SizedBox(width: 6),
+                Text(
+                  'VIA VPN · $protocols',
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: accent,
+                    letterSpacing: 1.5,
+                    fontSize: 10,
+                    fontFamily: 'JetBrainsMono',
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // ── SSDP section ───────────────────────────────────────────────
+          if (ssdp != null) ...[
+            _subLabel(context, 'SSDP / UPnP'),
+            Builder(
+              builder: (_) {
+                final p = _parseSsdp(ssdp);
+                return Column(
+                  children: [
+                    if (p.os != null)
+                      _row(context, Icons.computer, 'OS / Kernel', p.os!),
+                    if (p.product != null)
+                      _row(context, Icons.router, 'Software', p.product!),
+                    if (p.upnpVersion != null)
+                      _row(
+                        context,
+                        Icons.settings_ethernet,
+                        'UPnP',
+                        p.upnpVersion!,
+                      ),
+                    _rawText(context, ssdp),
+                  ],
+                );
+              },
+            ),
+          ],
+
+          // ── NetBIOS section ────────────────────────────────────────────
+          if (netbios != null) ...[
+            _subLabel(context, 'NetBIOS'),
+            Builder(
+              builder: (_) {
+                // Format: "PCNAME (WORKGROUP)" or "PCNAME (WORKGROUP)\nWindows 10 Pro"
+                final parts = netbios.split('\n');
+                final info = parts[0];
+                final os = parts.length > 1 ? parts[1] : null;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _row(
+                      context,
+                      Icons.desktop_windows,
+                      'Name',
+                      info.split(' ').first,
+                    ),
+                    if (info.contains('('))
+                      _row(
+                        context,
+                        Icons.group_work_outlined,
+                        'Workgroup',
+                        info
+                            .replaceAll('(', '')
+                            .replaceAll(')', '')
+                            .split(' ')
+                            .skip(1)
+                            .join(' '),
+                      ),
+                    if (os != null) _row(context, Icons.laptop, 'OS', os),
+                    _rawText(context, info),
+                  ],
+                );
+              },
+            ),
+          ],
+
+          // ── mDNS section ───────────────────────────────────────────────
+          if (mdns != null) ...[
+            _subLabel(context, 'mDNS / Bonjour'),
+            _row(
+              context,
+              Icons.devices_other,
+              'Device',
+              mdns.split(' [').first,
+            ),
+            if (mdns.contains('['))
+              _row(
+                context,
+                Icons.miscellaneous_services,
+                'Service',
+                mdns
+                    .replaceAll('[', '')
+                    .replaceAll(']', '')
+                    .split(' ')
+                    .skip(1)
+                    .join(' '),
+              ),
+            _rawText(context, mdns),
+          ],
+
+          const SizedBox(height: 4),
+        ],
+      ),
+    ).animate().fadeIn(delay: 30.ms);
+  }
+
+  Widget _subLabel(BuildContext context, String label) => Padding(
+    padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+    child: Text(
+      label,
+      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+        color: CyberpunkColors.primary.withAlpha(180),
+        fontSize: 10,
+        letterSpacing: 1.2,
+        fontFamily: 'JetBrainsMono',
+      ),
+    ),
+  );
+
+  Widget _row(
+    BuildContext context,
+    IconData icon,
+    String label,
+    String value,
+  ) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+    child: Row(
+      children: [
+        Icon(icon, size: 15, color: CyberpunkColors.primary.withAlpha(180)),
+        const SizedBox(width: 10),
+        SizedBox(
+          width: 76,
+          child: Text(
+            label,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: CyberpunkColors.textSecondary,
+              fontSize: 11,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            value,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: CyberpunkColors.textPrimary,
+              fontFamily: 'JetBrainsMono',
+              fontSize: 12,
+            ),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _rawText(BuildContext context, String raw) => Padding(
+    padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
+    child: Text(
+      raw,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+        color: CyberpunkColors.textSecondary.withAlpha(140),
+        fontFamily: 'JetBrainsMono',
+        fontSize: 10,
+      ),
+    ),
+  );
 }
 
 // ── Info card ─────────────────────────────────────────────────────────────────

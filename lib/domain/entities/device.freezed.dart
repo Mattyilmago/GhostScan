@@ -27,6 +27,18 @@ mixin _$Device {
   DateTime get lastSeen => throw _privateConstructorUsedError;
   bool get isTrusted => throw _privateConstructorUsedError;
 
+  /// Raw SSDP SERVER header string obtained via VPN discovery
+  /// e.g. "Linux/3.8.13+, UPnP/1.0, Portable SDK for UPnP devices/1.6.18"
+  String? get ssdpInfo => throw _privateConstructorUsedError;
+
+  /// NetBIOS machine name + workgroup from UDP 137 (Windows/Samba devices)
+  /// e.g. "DESKTOP-ABC123 (WORKGROUP)"
+  String? get netbiosInfo => throw _privateConstructorUsedError;
+
+  /// mDNS/DNS-SD service info from multicast 224.0.0.251:5353
+  /// e.g. "John's iPhone [apple-mobdev2]" or "Chromecast [googlecast]"
+  String? get mdnsInfo => throw _privateConstructorUsedError;
+
   /// Create a copy of Device
   /// with the given fields replaced by the non-null parameter values.
   @JsonKey(includeFromJson: false, includeToJson: false)
@@ -48,6 +60,9 @@ abstract class $DeviceCopyWith<$Res> {
     DateTime firstSeen,
     DateTime lastSeen,
     bool isTrusted,
+    String? ssdpInfo,
+    String? netbiosInfo,
+    String? mdnsInfo,
   });
 }
 
@@ -75,6 +90,9 @@ class _$DeviceCopyWithImpl<$Res, $Val extends Device>
     Object? firstSeen = null,
     Object? lastSeen = null,
     Object? isTrusted = null,
+    Object? ssdpInfo = freezed,
+    Object? netbiosInfo = freezed,
+    Object? mdnsInfo = freezed,
   }) {
     return _then(
       _value.copyWith(
@@ -114,6 +132,18 @@ class _$DeviceCopyWithImpl<$Res, $Val extends Device>
                 ? _value.isTrusted
                 : isTrusted // ignore: cast_nullable_to_non_nullable
                       as bool,
+            ssdpInfo: freezed == ssdpInfo
+                ? _value.ssdpInfo
+                : ssdpInfo // ignore: cast_nullable_to_non_nullable
+                      as String?,
+            netbiosInfo: freezed == netbiosInfo
+                ? _value.netbiosInfo
+                : netbiosInfo // ignore: cast_nullable_to_non_nullable
+                      as String?,
+            mdnsInfo: freezed == mdnsInfo
+                ? _value.mdnsInfo
+                : mdnsInfo // ignore: cast_nullable_to_non_nullable
+                      as String?,
           )
           as $Val,
     );
@@ -138,6 +168,9 @@ abstract class _$$DeviceImplCopyWith<$Res> implements $DeviceCopyWith<$Res> {
     DateTime firstSeen,
     DateTime lastSeen,
     bool isTrusted,
+    String? ssdpInfo,
+    String? netbiosInfo,
+    String? mdnsInfo,
   });
 }
 
@@ -164,6 +197,9 @@ class __$$DeviceImplCopyWithImpl<$Res>
     Object? firstSeen = null,
     Object? lastSeen = null,
     Object? isTrusted = null,
+    Object? ssdpInfo = freezed,
+    Object? netbiosInfo = freezed,
+    Object? mdnsInfo = freezed,
   }) {
     return _then(
       _$DeviceImpl(
@@ -203,6 +239,18 @@ class __$$DeviceImplCopyWithImpl<$Res>
             ? _value.isTrusted
             : isTrusted // ignore: cast_nullable_to_non_nullable
                   as bool,
+        ssdpInfo: freezed == ssdpInfo
+            ? _value.ssdpInfo
+            : ssdpInfo // ignore: cast_nullable_to_non_nullable
+                  as String?,
+        netbiosInfo: freezed == netbiosInfo
+            ? _value.netbiosInfo
+            : netbiosInfo // ignore: cast_nullable_to_non_nullable
+                  as String?,
+        mdnsInfo: freezed == mdnsInfo
+            ? _value.mdnsInfo
+            : mdnsInfo // ignore: cast_nullable_to_non_nullable
+                  as String?,
       ),
     );
   }
@@ -221,6 +269,9 @@ class _$DeviceImpl implements _Device {
     required this.firstSeen,
     required this.lastSeen,
     this.isTrusted = false,
+    this.ssdpInfo,
+    this.netbiosInfo,
+    this.mdnsInfo,
   });
 
   @override
@@ -244,9 +295,24 @@ class _$DeviceImpl implements _Device {
   @JsonKey()
   final bool isTrusted;
 
+  /// Raw SSDP SERVER header string obtained via VPN discovery
+  /// e.g. "Linux/3.8.13+, UPnP/1.0, Portable SDK for UPnP devices/1.6.18"
+  @override
+  final String? ssdpInfo;
+
+  /// NetBIOS machine name + workgroup from UDP 137 (Windows/Samba devices)
+  /// e.g. "DESKTOP-ABC123 (WORKGROUP)"
+  @override
+  final String? netbiosInfo;
+
+  /// mDNS/DNS-SD service info from multicast 224.0.0.251:5353
+  /// e.g. "John's iPhone [apple-mobdev2]" or "Chromecast [googlecast]"
+  @override
+  final String? mdnsInfo;
+
   @override
   String toString() {
-    return 'Device(id: $id, ip: $ip, mac: $mac, hostname: $hostname, vendor: $vendor, deviceType: $deviceType, firstSeen: $firstSeen, lastSeen: $lastSeen, isTrusted: $isTrusted)';
+    return 'Device(id: $id, ip: $ip, mac: $mac, hostname: $hostname, vendor: $vendor, deviceType: $deviceType, firstSeen: $firstSeen, lastSeen: $lastSeen, isTrusted: $isTrusted, ssdpInfo: $ssdpInfo, netbiosInfo: $netbiosInfo, mdnsInfo: $mdnsInfo)';
   }
 
   @override
@@ -267,7 +333,13 @@ class _$DeviceImpl implements _Device {
             (identical(other.lastSeen, lastSeen) ||
                 other.lastSeen == lastSeen) &&
             (identical(other.isTrusted, isTrusted) ||
-                other.isTrusted == isTrusted));
+                other.isTrusted == isTrusted) &&
+            (identical(other.ssdpInfo, ssdpInfo) ||
+                other.ssdpInfo == ssdpInfo) &&
+            (identical(other.netbiosInfo, netbiosInfo) ||
+                other.netbiosInfo == netbiosInfo) &&
+            (identical(other.mdnsInfo, mdnsInfo) ||
+                other.mdnsInfo == mdnsInfo));
   }
 
   @override
@@ -282,6 +354,9 @@ class _$DeviceImpl implements _Device {
     firstSeen,
     lastSeen,
     isTrusted,
+    ssdpInfo,
+    netbiosInfo,
+    mdnsInfo,
   );
 
   /// Create a copy of Device
@@ -304,6 +379,9 @@ abstract class _Device implements Device {
     required final DateTime firstSeen,
     required final DateTime lastSeen,
     final bool isTrusted,
+    final String? ssdpInfo,
+    final String? netbiosInfo,
+    final String? mdnsInfo,
   }) = _$DeviceImpl;
 
   @override
@@ -324,6 +402,21 @@ abstract class _Device implements Device {
   DateTime get lastSeen;
   @override
   bool get isTrusted;
+
+  /// Raw SSDP SERVER header string obtained via VPN discovery
+  /// e.g. "Linux/3.8.13+, UPnP/1.0, Portable SDK for UPnP devices/1.6.18"
+  @override
+  String? get ssdpInfo;
+
+  /// NetBIOS machine name + workgroup from UDP 137 (Windows/Samba devices)
+  /// e.g. "DESKTOP-ABC123 (WORKGROUP)"
+  @override
+  String? get netbiosInfo;
+
+  /// mDNS/DNS-SD service info from multicast 224.0.0.251:5353
+  /// e.g. "John's iPhone [apple-mobdev2]" or "Chromecast [googlecast]"
+  @override
+  String? get mdnsInfo;
 
   /// Create a copy of Device
   /// with the given fields replaced by the non-null parameter values.

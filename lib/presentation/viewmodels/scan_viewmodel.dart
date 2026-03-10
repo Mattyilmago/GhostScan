@@ -4,6 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/entities/device.dart';
 import '../../domain/usecases/scan/scan_lan_usecase.dart';
+import '../../services/vpn/vpn_bridge.dart';
+import '../providers/scan_providers.dart' show scanLanUseCaseFactoryProvider;
 
 // ── State model ───────────────────────────────────────────────────────────────
 
@@ -20,6 +22,8 @@ class ScanState {
     this.total = 254,
     this.localIp,
     this.error,
+    this.vpnReady = false,
+    this.vpnPermissionPending = false,
   });
 
   final ScanStatus status;
@@ -39,6 +43,12 @@ class ScanState {
   /// Non-null only when [status] is [ScanStatus.error].
   final String? error;
 
+  /// Whether the user has granted VPN permission for SSDP enrichment.
+  final bool vpnReady;
+
+  /// True while the VPN permission dialog is visible or being processed.
+  final bool vpnPermissionPending;
+
   double get progress => total == 0 ? 0 : scanned / total;
   bool get isScanning => status == ScanStatus.scanning;
 
@@ -49,6 +59,8 @@ class ScanState {
     int? total,
     String? localIp,
     String? error,
+    bool? vpnReady,
+    bool? vpnPermissionPending,
   }) => ScanState(
     status: status ?? this.status,
     devices: devices ?? this.devices,
@@ -56,6 +68,8 @@ class ScanState {
     total: total ?? this.total,
     localIp: localIp ?? this.localIp,
     error: error ?? this.error,
+    vpnReady: vpnReady ?? this.vpnReady,
+    vpnPermissionPending: vpnPermissionPending ?? this.vpnPermissionPending,
   );
 }
 
@@ -67,16 +81,42 @@ class ScanState {
 /// the state for each discovered device. The UI reacts automatically via
 /// Riverpod's `ref.watch`.
 class ScanNotifier extends StateNotifier<ScanState> {
-  ScanNotifier(this._useCase) : super(const ScanState());
+  ScanNotifier(ScanLanUseCase _, this._ref) : super(const ScanState()) {
+    _initVpnPermission();
+  }
 
-  final ScanLanUseCase _useCase;
+  final Ref _ref;
   StreamSubscription<Device>? _sub;
+
+  // ─── VPN permission ────────────────────────────────────────────────────────
+
+  /// Checks at boot whether VPN permission was already granted (no dialog).
+  Future<void> _initVpnPermission() async {
+    final already = await VpnBridge.hasPermission();
+    if (already) state = state.copyWith(vpnReady: true);
+  }
+
+  /// Shows the Android "Connection request" system dialog and updates state.
+  /// Called by the UI banner when the user taps "Allow VPN".
+  Future<void> requestVpnPermission() async {
+    if (state.vpnPermissionPending || state.vpnReady) return;
+    state = state.copyWith(vpnPermissionPending: true);
+    final granted = await VpnBridge.requestPermission();
+    state = state.copyWith(vpnReady: granted, vpnPermissionPending: false);
+  }
+
+  // ─── Scan ──────────────────────────────────────────────────────────────────
 
   Future<void> startScan() async {
     if (state.isScanning) return;
 
-    // Fetch local IP before starting so the UI can display it immediately.
-    final localIp = await _useCase.getLocalIp();
+    // Build the use case with the live vpnReady flag directly — avoids a
+    // circular provider dependency.
+    final useCase = _ref.read(scanLanUseCaseFactoryProvider)(
+      vpnReady: state.vpnReady,
+    );
+
+    final localIp = await useCase.getLocalIp();
     if (localIp == null) {
       state = state.copyWith(
         status: ScanStatus.error,
@@ -89,10 +129,11 @@ class ScanNotifier extends StateNotifier<ScanState> {
       status: ScanStatus.scanning,
       localIp: localIp,
       total: 254,
+      vpnReady: state.vpnReady,
     );
 
     await _sub?.cancel();
-    _sub = _useCase.execute().listen(
+    _sub = useCase.execute().listen(
       (device) {
         // Replace an existing entry with the same IP (silent pass may update
         // MAC for a previously MAC-less device) or append a new one.
@@ -129,7 +170,8 @@ class ScanNotifier extends StateNotifier<ScanState> {
 
   void reset() {
     _sub?.cancel();
-    state = const ScanState();
+    VpnBridge.stop();
+    state = ScanState(vpnReady: state.vpnReady);
   }
 
   @override

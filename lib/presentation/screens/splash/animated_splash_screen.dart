@@ -49,7 +49,7 @@ class _AnimatedSplashScreenState extends State<AnimatedSplashScreen> {
                 shape: BoxShape.circle,
                 boxShadow: [
                   BoxShadow(
-                    color: _glowColor.withOpacity(0.5),
+                    color: _glowColor.withValues(alpha: 0.5),
                     blurRadius: 24,
                     spreadRadius: 6,
                   ),
@@ -80,7 +80,7 @@ class _AnimatedSplashScreenState extends State<AnimatedSplashScreen> {
                     letterSpacing: 4,
                     shadows: [
                       Shadow(
-                        color: _glowColor.withOpacity(0.7),
+                        color: _glowColor.withValues(alpha: 0.7),
                         blurRadius: 20,
                       ),
                     ],
@@ -91,7 +91,7 @@ class _AnimatedSplashScreenState extends State<AnimatedSplashScreen> {
                   'NETWORK ANALYZER',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    color: _glowColor.withOpacity(0.5),
+                    color: _glowColor.withValues(alpha: 0.5),
                     fontSize: 11,
                     letterSpacing: 5,
                   ),

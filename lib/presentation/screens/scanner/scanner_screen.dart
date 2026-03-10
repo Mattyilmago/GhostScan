@@ -5,8 +5,8 @@ import 'package:go_router/go_router.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 
 import '../../../core/theme/cyberpunk_theme.dart';
+import '../../../core/theme/device_type_theme.dart';
 import '../../../domain/entities/device.dart';
-import '../../../domain/entities/device_type.dart';
 import '../../providers/scan_providers.dart';
 import '../../viewmodels/scan_viewmodel.dart';
 
@@ -59,6 +59,19 @@ class ScannerScreen extends ConsumerWidget {
               deviceCount: scan.devices.length,
             ),
           ),
+          // VPN permission banner — shown once until the user grants or
+          // explicitly dismisses it.  Granting enables SSDP enrichment during
+          // the next scan (device names for routers, PCs, smart TVs).
+          if (!scan.vpnReady && !scan.isScanning)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: _VpnBanner(
+                pending: scan.vpnPermissionPending,
+                onAllow: () => ref
+                    .read(scanNotifierProvider.notifier)
+                    .requestVpnPermission(),
+              ),
+            ).animate().fadeIn(delay: 200.ms),
           // Hide the radar once the scan is complete so the device list gets
           // the full available height. AnimatedSize collapses smoothly.
           AnimatedSize(
@@ -338,7 +351,7 @@ class _DeviceCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final typeColor = _colorForType(device.deviceType);
+    final typeColor = DeviceTypeTheme.colorFor(device.deviceType);
     return GestureDetector(
       onTap: () => context.push('/scan/device', extra: device),
       child: Container(
@@ -347,7 +360,7 @@ class _DeviceCard extends StatelessWidget {
         decoration: BoxDecoration(
           color: CyberpunkColors.surface,
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: CyberpunkColors.border),
+          border: Border.all(color: typeColor.withAlpha(50)),
         ),
         child: Row(
           children: [
@@ -360,7 +373,7 @@ class _DeviceCard extends StatelessWidget {
                 border: Border.all(color: typeColor.withAlpha(80)),
               ),
               child: Icon(
-                _iconForType(device.deviceType),
+                DeviceTypeTheme.iconFor(device.deviceType),
                 color: typeColor,
                 size: 20,
               ),
@@ -412,17 +425,19 @@ class _DeviceCard extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
                 color: typeColor.withAlpha(20),
-                borderRadius: BorderRadius.circular(4),
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: typeColor.withAlpha(80)),
               ),
               child: Text(
-                _labelForType(device.deviceType),
+                DeviceTypeTheme.labelFor(device.deviceType),
                 style: Theme.of(context).textTheme.labelSmall?.copyWith(
                   color: typeColor,
                   fontSize: 9,
-                  letterSpacing: 0.5,
+                  letterSpacing: 1,
+                  fontFamily: 'JetBrainsMono',
                 ),
               ),
             ),
@@ -431,36 +446,6 @@ class _DeviceCard extends StatelessWidget {
       ),
     );
   }
-
-  IconData _iconForType(DeviceType type) => switch (type) {
-    DeviceType.router => Icons.router,
-    DeviceType.phone => Icons.smartphone,
-    DeviceType.computer => Icons.computer,
-    DeviceType.printer => Icons.print,
-    DeviceType.iot => Icons.memory,
-    DeviceType.smartTv => Icons.tv,
-    DeviceType.unknown => Icons.device_unknown,
-  };
-
-  Color _colorForType(DeviceType type) => switch (type) {
-    DeviceType.router => CyberpunkColors.primary,
-    DeviceType.phone => CyberpunkColors.secondary,
-    DeviceType.computer => CyberpunkColors.textPrimary,
-    DeviceType.printer => CyberpunkColors.warning,
-    DeviceType.iot => CyberpunkColors.primary,
-    DeviceType.smartTv => CyberpunkColors.secondary,
-    DeviceType.unknown => CyberpunkColors.textSecondary,
-  };
-
-  String _labelForType(DeviceType type) => switch (type) {
-    DeviceType.router => 'ROUTER',
-    DeviceType.phone => 'PHONE',
-    DeviceType.computer => 'PC',
-    DeviceType.printer => 'PRINTER',
-    DeviceType.iot => 'IOT',
-    DeviceType.smartTv => 'TV',
-    DeviceType.unknown => 'UNKNOWN',
-  };
 }
 
 // ─── Radar widget ───────────────────────────────────────────────────────────────
@@ -560,4 +545,83 @@ class _CrosshairPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_CrosshairPainter oldDelegate) => false;
+}
+
+// ─── VPN permission banner ──────────────────────────────────────────────────────
+//
+// Shown before the first scan when VPN permission has not been granted yet.
+// Granting allows GhostVpnService to run SSDP discovery alongside Phase 5
+// and fill in device names for UPnP-capable hosts (routers, PCs, smart TVs).
+
+class _VpnBanner extends StatelessWidget {
+  const _VpnBanner({required this.pending, required this.onAllow});
+
+  final bool pending;
+  final VoidCallback onAllow;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: CyberpunkColors.primary.withAlpha(12),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: CyberpunkColors.primary.withAlpha(60)),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.enhanced_encryption_outlined,
+            size: 16,
+            color: CyberpunkColors.primary.withAlpha(200),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Allow local VPN to enrich device names via SSDP',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: CyberpunkColors.textSecondary,
+                fontSize: 11,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          pending
+              ? SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.5,
+                    color: CyberpunkColors.primary,
+                  ),
+                )
+              : GestureDetector(
+                  onTap: onAllow,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: CyberpunkColors.primary.withAlpha(30),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(
+                        color: CyberpunkColors.primary.withAlpha(100),
+                      ),
+                    ),
+                    child: Text(
+                      'ALLOW',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: CyberpunkColors.primary,
+                        fontSize: 10,
+                        fontFamily: 'JetBrainsMono',
+                        letterSpacing: 1,
+                      ),
+                    ),
+                  ),
+                ),
+        ],
+      ),
+    );
+  }
 }

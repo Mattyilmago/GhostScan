@@ -21,5 +21,17 @@ class Device with _$Device {
     required DateTime firstSeen,
     required DateTime lastSeen,
     @Default(false) bool isTrusted,
+
+    /// Raw SSDP SERVER header string obtained via VPN discovery
+    /// e.g. "Linux/3.8.13+, UPnP/1.0, Portable SDK for UPnP devices/1.6.18"
+    String? ssdpInfo,
+
+    /// NetBIOS machine name + workgroup from UDP 137 (Windows/Samba devices)
+    /// e.g. "DESKTOP-ABC123 (WORKGROUP)"
+    String? netbiosInfo,
+
+    /// mDNS/DNS-SD service info from multicast 224.0.0.251:5353
+    /// e.g. "John's iPhone [apple-mobdev2]" or "Chromecast [googlecast]"
+    String? mdnsInfo,
   }) = _Device;
 }

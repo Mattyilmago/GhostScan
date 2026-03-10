@@ -16,6 +16,9 @@ abstract interface class IDeviceRepository {
   /// Returns the device with the given database [id], or null if not found.
   Future<Device?> findById(int id);
 
+  /// Returns the device currently stored for [ip], or null if not seen.
+  Future<Device?> findByIp(String ip);
+
   /// Inserts or updates a device record. Returns the row id.
   Future<int> upsert(Device device);
 

@@ -44,6 +44,9 @@ class DeviceRepositoryImpl implements IDeviceRepository {
   }
 
   @override
+  Future<Device?> findByIp(String ip) => _findByIp(ip);
+
+  @override
   Future<Device?> findById(int id) async {
     final row = await (_db.select(
       _db.devices,
@@ -53,12 +56,12 @@ class DeviceRepositoryImpl implements IDeviceRepository {
 
   // ── Writes ────────────────────────────────────────────────────────────────
 
-  @override
   /// Returns true for MACs that carry no real information: empty string or the
   /// legacy `ff:ff:ff:xx:xx:xx` placeholder that older code versions generated.
   static bool _isStubMac(String mac) =>
       mac.isEmpty || mac.toLowerCase().startsWith('ff:ff:ff:');
 
+  @override
   Future<int> upsert(Device device) async {
     // Primary key: real MAC (if known) or IP (if MAC is still a stub/unknown).
     // IMPORTANT fallback: if a device was previously stored with mac='' (or
@@ -90,6 +93,16 @@ class DeviceRepositoryImpl implements IDeviceRepository {
           deviceType: Value(device.deviceType.name),
           lastSeen: Value(device.lastSeen),
           isTrusted: Value(device.isTrusted),
+          // Only overwrite ssdpInfo if we have new data.
+          ssdpInfo: device.ssdpInfo != null
+              ? Value(device.ssdpInfo)
+              : const Value.absent(),
+          netbiosInfo: device.netbiosInfo != null
+              ? Value(device.netbiosInfo)
+              : const Value.absent(),
+          mdnsInfo: device.mdnsInfo != null
+              ? Value(device.mdnsInfo)
+              : const Value.absent(),
         ),
       );
       return existing.id;
@@ -106,6 +119,9 @@ class DeviceRepositoryImpl implements IDeviceRepository {
               firstSeen: device.firstSeen,
               lastSeen: device.lastSeen,
               isTrusted: Value(device.isTrusted),
+              ssdpInfo: Value(device.ssdpInfo),
+              netbiosInfo: Value(device.netbiosInfo),
+              mdnsInfo: Value(device.mdnsInfo),
             ),
           );
     }
@@ -160,6 +176,9 @@ class DeviceRepositoryImpl implements IDeviceRepository {
     firstSeen: row.firstSeen,
     lastSeen: row.lastSeen,
     isTrusted: row.isTrusted,
+    ssdpInfo: row.ssdpInfo,
+    netbiosInfo: row.netbiosInfo,
+    mdnsInfo: row.mdnsInfo,
   );
 }
 

@@ -32,5 +32,6 @@
     "dart.openDevTools": "flutter",
     // Hot reload on save
     "dart.flutterHotReloadOnSave": "always",
-    "dart.flutterHotRestartOnSave": false
+    "dart.flutterHotRestartOnSave": false,
+    "cmake.sourceDirectory": "C:/Users/moscu/OneDrive/Desktop/Informatica/GhostScan/android/app"
 }

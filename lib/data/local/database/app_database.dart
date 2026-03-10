@@ -18,6 +18,15 @@ class Devices extends Table {
   DateTimeColumn get firstSeen => dateTime()();
   DateTimeColumn get lastSeen => dateTime()();
   BoolColumn get isTrusted => boolean().withDefault(const Constant(false))();
+
+  /// Raw SSDP SERVER header (from VPN discovery). Added in schemaVersion 2.
+  TextColumn get ssdpInfo => text().nullable()();
+
+  /// NetBIOS device info (from VPN discovery). Added in schemaVersion 3.
+  TextColumn get netbiosInfo => text().nullable()();
+
+  /// mDNS device info (from VPN discovery). Added in schemaVersion 3.
+  TextColumn get mdnsInfo => text().nullable()();
 }
 
 @DataClassName('ScanResultRow')
@@ -69,7 +78,18 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase() : super(_openConnection());
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 3;
+
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+    onUpgrade: (m, from, to) async {
+      if (from < 2) await m.addColumn(devices, devices.ssdpInfo);
+      if (from < 3) {
+        await m.addColumn(devices, devices.netbiosInfo);
+        await m.addColumn(devices, devices.mdnsInfo);
+      }
+    },
+  );
 
   static QueryExecutor _openConnection() {
     return driftDatabase(name: 'ghostscan');

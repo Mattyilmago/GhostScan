@@ -108,6 +108,39 @@ class $DevicesTable extends Devices with TableInfo<$DevicesTable, DeviceRow> {
     ),
     defaultValue: const Constant(false),
   );
+  static const VerificationMeta _ssdpInfoMeta = const VerificationMeta(
+    'ssdpInfo',
+  );
+  @override
+  late final GeneratedColumn<String> ssdpInfo = GeneratedColumn<String>(
+    'ssdp_info',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _netbiosInfoMeta = const VerificationMeta(
+    'netbiosInfo',
+  );
+  @override
+  late final GeneratedColumn<String> netbiosInfo = GeneratedColumn<String>(
+    'netbios_info',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _mdnsInfoMeta = const VerificationMeta(
+    'mdnsInfo',
+  );
+  @override
+  late final GeneratedColumn<String> mdnsInfo = GeneratedColumn<String>(
+    'mdns_info',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -119,6 +152,9 @@ class $DevicesTable extends Devices with TableInfo<$DevicesTable, DeviceRow> {
     firstSeen,
     lastSeen,
     isTrusted,
+    ssdpInfo,
+    netbiosInfo,
+    mdnsInfo,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -188,6 +224,27 @@ class $DevicesTable extends Devices with TableInfo<$DevicesTable, DeviceRow> {
         isTrusted.isAcceptableOrUnknown(data['is_trusted']!, _isTrustedMeta),
       );
     }
+    if (data.containsKey('ssdp_info')) {
+      context.handle(
+        _ssdpInfoMeta,
+        ssdpInfo.isAcceptableOrUnknown(data['ssdp_info']!, _ssdpInfoMeta),
+      );
+    }
+    if (data.containsKey('netbios_info')) {
+      context.handle(
+        _netbiosInfoMeta,
+        netbiosInfo.isAcceptableOrUnknown(
+          data['netbios_info']!,
+          _netbiosInfoMeta,
+        ),
+      );
+    }
+    if (data.containsKey('mdns_info')) {
+      context.handle(
+        _mdnsInfoMeta,
+        mdnsInfo.isAcceptableOrUnknown(data['mdns_info']!, _mdnsInfoMeta),
+      );
+    }
     return context;
   }
 
@@ -233,6 +290,18 @@ class $DevicesTable extends Devices with TableInfo<$DevicesTable, DeviceRow> {
         DriftSqlType.bool,
         data['${effectivePrefix}is_trusted'],
       )!,
+      ssdpInfo: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}ssdp_info'],
+      ),
+      netbiosInfo: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}netbios_info'],
+      ),
+      mdnsInfo: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}mdns_info'],
+      ),
     );
   }
 
@@ -252,6 +321,15 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
   final DateTime firstSeen;
   final DateTime lastSeen;
   final bool isTrusted;
+
+  /// Raw SSDP SERVER header (from VPN discovery). Added in schemaVersion 2.
+  final String? ssdpInfo;
+
+  /// NetBIOS device info (from VPN discovery). Added in schemaVersion 3.
+  final String? netbiosInfo;
+
+  /// mDNS device info (from VPN discovery). Added in schemaVersion 3.
+  final String? mdnsInfo;
   const DeviceRow({
     required this.id,
     required this.ip,
@@ -262,6 +340,9 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
     required this.firstSeen,
     required this.lastSeen,
     required this.isTrusted,
+    this.ssdpInfo,
+    this.netbiosInfo,
+    this.mdnsInfo,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -279,6 +360,15 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
     map['first_seen'] = Variable<DateTime>(firstSeen);
     map['last_seen'] = Variable<DateTime>(lastSeen);
     map['is_trusted'] = Variable<bool>(isTrusted);
+    if (!nullToAbsent || ssdpInfo != null) {
+      map['ssdp_info'] = Variable<String>(ssdpInfo);
+    }
+    if (!nullToAbsent || netbiosInfo != null) {
+      map['netbios_info'] = Variable<String>(netbiosInfo);
+    }
+    if (!nullToAbsent || mdnsInfo != null) {
+      map['mdns_info'] = Variable<String>(mdnsInfo);
+    }
     return map;
   }
 
@@ -297,6 +387,15 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
       firstSeen: Value(firstSeen),
       lastSeen: Value(lastSeen),
       isTrusted: Value(isTrusted),
+      ssdpInfo: ssdpInfo == null && nullToAbsent
+          ? const Value.absent()
+          : Value(ssdpInfo),
+      netbiosInfo: netbiosInfo == null && nullToAbsent
+          ? const Value.absent()
+          : Value(netbiosInfo),
+      mdnsInfo: mdnsInfo == null && nullToAbsent
+          ? const Value.absent()
+          : Value(mdnsInfo),
     );
   }
 
@@ -315,6 +414,9 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
       firstSeen: serializer.fromJson<DateTime>(json['firstSeen']),
       lastSeen: serializer.fromJson<DateTime>(json['lastSeen']),
       isTrusted: serializer.fromJson<bool>(json['isTrusted']),
+      ssdpInfo: serializer.fromJson<String?>(json['ssdpInfo']),
+      netbiosInfo: serializer.fromJson<String?>(json['netbiosInfo']),
+      mdnsInfo: serializer.fromJson<String?>(json['mdnsInfo']),
     );
   }
   @override
@@ -330,6 +432,9 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
       'firstSeen': serializer.toJson<DateTime>(firstSeen),
       'lastSeen': serializer.toJson<DateTime>(lastSeen),
       'isTrusted': serializer.toJson<bool>(isTrusted),
+      'ssdpInfo': serializer.toJson<String?>(ssdpInfo),
+      'netbiosInfo': serializer.toJson<String?>(netbiosInfo),
+      'mdnsInfo': serializer.toJson<String?>(mdnsInfo),
     };
   }
 
@@ -343,6 +448,9 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
     DateTime? firstSeen,
     DateTime? lastSeen,
     bool? isTrusted,
+    Value<String?> ssdpInfo = const Value.absent(),
+    Value<String?> netbiosInfo = const Value.absent(),
+    Value<String?> mdnsInfo = const Value.absent(),
   }) => DeviceRow(
     id: id ?? this.id,
     ip: ip ?? this.ip,
@@ -353,6 +461,9 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
     firstSeen: firstSeen ?? this.firstSeen,
     lastSeen: lastSeen ?? this.lastSeen,
     isTrusted: isTrusted ?? this.isTrusted,
+    ssdpInfo: ssdpInfo.present ? ssdpInfo.value : this.ssdpInfo,
+    netbiosInfo: netbiosInfo.present ? netbiosInfo.value : this.netbiosInfo,
+    mdnsInfo: mdnsInfo.present ? mdnsInfo.value : this.mdnsInfo,
   );
   DeviceRow copyWithCompanion(DevicesCompanion data) {
     return DeviceRow(
@@ -367,6 +478,11 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
       firstSeen: data.firstSeen.present ? data.firstSeen.value : this.firstSeen,
       lastSeen: data.lastSeen.present ? data.lastSeen.value : this.lastSeen,
       isTrusted: data.isTrusted.present ? data.isTrusted.value : this.isTrusted,
+      ssdpInfo: data.ssdpInfo.present ? data.ssdpInfo.value : this.ssdpInfo,
+      netbiosInfo: data.netbiosInfo.present
+          ? data.netbiosInfo.value
+          : this.netbiosInfo,
+      mdnsInfo: data.mdnsInfo.present ? data.mdnsInfo.value : this.mdnsInfo,
     );
   }
 
@@ -381,7 +497,10 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
           ..write('deviceType: $deviceType, ')
           ..write('firstSeen: $firstSeen, ')
           ..write('lastSeen: $lastSeen, ')
-          ..write('isTrusted: $isTrusted')
+          ..write('isTrusted: $isTrusted, ')
+          ..write('ssdpInfo: $ssdpInfo, ')
+          ..write('netbiosInfo: $netbiosInfo, ')
+          ..write('mdnsInfo: $mdnsInfo')
           ..write(')'))
         .toString();
   }
@@ -397,6 +516,9 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
     firstSeen,
     lastSeen,
     isTrusted,
+    ssdpInfo,
+    netbiosInfo,
+    mdnsInfo,
   );
   @override
   bool operator ==(Object other) =>
@@ -410,7 +532,10 @@ class DeviceRow extends DataClass implements Insertable<DeviceRow> {
           other.deviceType == this.deviceType &&
           other.firstSeen == this.firstSeen &&
           other.lastSeen == this.lastSeen &&
-          other.isTrusted == this.isTrusted);
+          other.isTrusted == this.isTrusted &&
+          other.ssdpInfo == this.ssdpInfo &&
+          other.netbiosInfo == this.netbiosInfo &&
+          other.mdnsInfo == this.mdnsInfo);
 }
 
 class DevicesCompanion extends UpdateCompanion<DeviceRow> {
@@ -423,6 +548,9 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
   final Value<DateTime> firstSeen;
   final Value<DateTime> lastSeen;
   final Value<bool> isTrusted;
+  final Value<String?> ssdpInfo;
+  final Value<String?> netbiosInfo;
+  final Value<String?> mdnsInfo;
   const DevicesCompanion({
     this.id = const Value.absent(),
     this.ip = const Value.absent(),
@@ -433,6 +561,9 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
     this.firstSeen = const Value.absent(),
     this.lastSeen = const Value.absent(),
     this.isTrusted = const Value.absent(),
+    this.ssdpInfo = const Value.absent(),
+    this.netbiosInfo = const Value.absent(),
+    this.mdnsInfo = const Value.absent(),
   });
   DevicesCompanion.insert({
     this.id = const Value.absent(),
@@ -444,6 +575,9 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
     required DateTime firstSeen,
     required DateTime lastSeen,
     this.isTrusted = const Value.absent(),
+    this.ssdpInfo = const Value.absent(),
+    this.netbiosInfo = const Value.absent(),
+    this.mdnsInfo = const Value.absent(),
   }) : ip = Value(ip),
        mac = Value(mac),
        firstSeen = Value(firstSeen),
@@ -458,6 +592,9 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
     Expression<DateTime>? firstSeen,
     Expression<DateTime>? lastSeen,
     Expression<bool>? isTrusted,
+    Expression<String>? ssdpInfo,
+    Expression<String>? netbiosInfo,
+    Expression<String>? mdnsInfo,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -469,6 +606,9 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
       if (firstSeen != null) 'first_seen': firstSeen,
       if (lastSeen != null) 'last_seen': lastSeen,
       if (isTrusted != null) 'is_trusted': isTrusted,
+      if (ssdpInfo != null) 'ssdp_info': ssdpInfo,
+      if (netbiosInfo != null) 'netbios_info': netbiosInfo,
+      if (mdnsInfo != null) 'mdns_info': mdnsInfo,
     });
   }
 
@@ -482,6 +622,9 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
     Value<DateTime>? firstSeen,
     Value<DateTime>? lastSeen,
     Value<bool>? isTrusted,
+    Value<String?>? ssdpInfo,
+    Value<String?>? netbiosInfo,
+    Value<String?>? mdnsInfo,
   }) {
     return DevicesCompanion(
       id: id ?? this.id,
@@ -493,6 +636,9 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
       firstSeen: firstSeen ?? this.firstSeen,
       lastSeen: lastSeen ?? this.lastSeen,
       isTrusted: isTrusted ?? this.isTrusted,
+      ssdpInfo: ssdpInfo ?? this.ssdpInfo,
+      netbiosInfo: netbiosInfo ?? this.netbiosInfo,
+      mdnsInfo: mdnsInfo ?? this.mdnsInfo,
     );
   }
 
@@ -526,6 +672,15 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
     if (isTrusted.present) {
       map['is_trusted'] = Variable<bool>(isTrusted.value);
     }
+    if (ssdpInfo.present) {
+      map['ssdp_info'] = Variable<String>(ssdpInfo.value);
+    }
+    if (netbiosInfo.present) {
+      map['netbios_info'] = Variable<String>(netbiosInfo.value);
+    }
+    if (mdnsInfo.present) {
+      map['mdns_info'] = Variable<String>(mdnsInfo.value);
+    }
     return map;
   }
 
@@ -540,7 +695,10 @@ class DevicesCompanion extends UpdateCompanion<DeviceRow> {
           ..write('deviceType: $deviceType, ')
           ..write('firstSeen: $firstSeen, ')
           ..write('lastSeen: $lastSeen, ')
-          ..write('isTrusted: $isTrusted')
+          ..write('isTrusted: $isTrusted, ')
+          ..write('ssdpInfo: $ssdpInfo, ')
+          ..write('netbiosInfo: $netbiosInfo, ')
+          ..write('mdnsInfo: $mdnsInfo')
           ..write(')'))
         .toString();
   }
@@ -2272,6 +2430,9 @@ typedef $$DevicesTableCreateCompanionBuilder =
       required DateTime firstSeen,
       required DateTime lastSeen,
       Value<bool> isTrusted,
+      Value<String?> ssdpInfo,
+      Value<String?> netbiosInfo,
+      Value<String?> mdnsInfo,
     });
 typedef $$DevicesTableUpdateCompanionBuilder =
     DevicesCompanion Function({
@@ -2284,6 +2445,9 @@ typedef $$DevicesTableUpdateCompanionBuilder =
       Value<DateTime> firstSeen,
       Value<DateTime> lastSeen,
       Value<bool> isTrusted,
+      Value<String?> ssdpInfo,
+      Value<String?> netbiosInfo,
+      Value<String?> mdnsInfo,
     });
 
 final class $$DevicesTableReferences
@@ -2398,6 +2562,21 @@ class $$DevicesTableFilterComposer
 
   ColumnFilters<bool> get isTrusted => $composableBuilder(
     column: $table.isTrusted,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get ssdpInfo => $composableBuilder(
+    column: $table.ssdpInfo,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get netbiosInfo => $composableBuilder(
+    column: $table.netbiosInfo,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get mdnsInfo => $composableBuilder(
+    column: $table.mdnsInfo,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -2530,6 +2709,21 @@ class $$DevicesTableOrderingComposer
     column: $table.isTrusted,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<String> get ssdpInfo => $composableBuilder(
+    column: $table.ssdpInfo,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get netbiosInfo => $composableBuilder(
+    column: $table.netbiosInfo,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get mdnsInfo => $composableBuilder(
+    column: $table.mdnsInfo,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$DevicesTableAnnotationComposer
@@ -2569,6 +2763,17 @@ class $$DevicesTableAnnotationComposer
 
   GeneratedColumn<bool> get isTrusted =>
       $composableBuilder(column: $table.isTrusted, builder: (column) => column);
+
+  GeneratedColumn<String> get ssdpInfo =>
+      $composableBuilder(column: $table.ssdpInfo, builder: (column) => column);
+
+  GeneratedColumn<String> get netbiosInfo => $composableBuilder(
+    column: $table.netbiosInfo,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get mdnsInfo =>
+      $composableBuilder(column: $table.mdnsInfo, builder: (column) => column);
 
   Expression<T> scanResultsRefs<T extends Object>(
     Expression<T> Function($$ScanResultsTableAnnotationComposer a) f,
@@ -2687,6 +2892,9 @@ class $$DevicesTableTableManager
                 Value<DateTime> firstSeen = const Value.absent(),
                 Value<DateTime> lastSeen = const Value.absent(),
                 Value<bool> isTrusted = const Value.absent(),
+                Value<String?> ssdpInfo = const Value.absent(),
+                Value<String?> netbiosInfo = const Value.absent(),
+                Value<String?> mdnsInfo = const Value.absent(),
               }) => DevicesCompanion(
                 id: id,
                 ip: ip,
@@ -2697,6 +2905,9 @@ class $$DevicesTableTableManager
                 firstSeen: firstSeen,
                 lastSeen: lastSeen,
                 isTrusted: isTrusted,
+                ssdpInfo: ssdpInfo,
+                netbiosInfo: netbiosInfo,
+                mdnsInfo: mdnsInfo,
               ),
           createCompanionCallback:
               ({
@@ -2709,6 +2920,9 @@ class $$DevicesTableTableManager
                 required DateTime firstSeen,
                 required DateTime lastSeen,
                 Value<bool> isTrusted = const Value.absent(),
+                Value<String?> ssdpInfo = const Value.absent(),
+                Value<String?> netbiosInfo = const Value.absent(),
+                Value<String?> mdnsInfo = const Value.absent(),
               }) => DevicesCompanion.insert(
                 id: id,
                 ip: ip,
@@ -2719,6 +2933,9 @@ class $$DevicesTableTableManager
                 firstSeen: firstSeen,
                 lastSeen: lastSeen,
                 isTrusted: isTrusted,
+                ssdpInfo: ssdpInfo,
+                netbiosInfo: netbiosInfo,
+                mdnsInfo: mdnsInfo,
               ),
           withReferenceMapper: (p0) => p0
               .map(
