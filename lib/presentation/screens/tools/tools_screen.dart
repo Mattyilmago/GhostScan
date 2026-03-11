@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/cyberpunk_theme.dart';
 
@@ -29,7 +30,7 @@ class ToolsScreen extends StatelessWidget {
             crossAxisSpacing: 12,
             mainAxisSpacing: 12,
             childAspectRatio: 1.4,
-            children: _tools
+            children: _buildTools(context)
                 .asMap()
                 .entries
                 .map(
@@ -44,7 +45,7 @@ class ToolsScreen extends StatelessWidget {
     );
   }
 
-  static const _tools = [
+  List<_ToolInfo> _buildTools(BuildContext context) => [
     _ToolInfo(
       icon: Icons.dns_outlined,
       title: 'DNS Lookup',
@@ -68,12 +69,14 @@ class ToolsScreen extends StatelessWidget {
       title: 'Ping',
       subtitle: 'RTT graph · Jitter',
       color: CyberpunkColors.primary,
+      onTap: () => context.push('/tools/ping'),
     ),
     _ToolInfo(
       icon: Icons.route_outlined,
       title: 'Traceroute',
       subtitle: 'Hop visualization',
       color: CyberpunkColors.secondary,
+      onTap: () => context.push('/tools/traceroute'),
     ),
     _ToolInfo(
       icon: Icons.power_settings_new,
@@ -119,12 +122,14 @@ class _ToolInfo {
   final String title;
   final String subtitle;
   final Color color;
+  final VoidCallback? onTap;
 
   const _ToolInfo({
     required this.icon,
     required this.title,
     required this.subtitle,
     required this.color,
+    this.onTap,
   });
 }
 
@@ -138,7 +143,7 @@ class _ToolTile extends StatelessWidget {
       color: CyberpunkColors.surface,
       borderRadius: BorderRadius.circular(12),
       child: InkWell(
-        onTap: () {},
+        onTap: tool.onTap,
         borderRadius: BorderRadius.circular(12),
         child: Container(
           padding: const EdgeInsets.all(14),

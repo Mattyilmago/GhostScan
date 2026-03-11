@@ -158,58 +158,95 @@
 
 ```
 lib/
-├── core/                        # Shared utilities, constants, theme, DI
-│   ├── di/                      # Dependency injection (get_it + injectable)
-│   ├── theme/                   # CyberpunkTheme, colors, text styles
-│   ├── utils/                   # Extensions, formatters, validators
-│   └── constants/               # App constants, port lists, CVE DB path
+├── core/
+│   ├── router/
+│   │   └── app_router.dart              # go_router config — all named routes
+│   └── theme/
+│       ├── cyberpunk_theme.dart         # ThemeData, CyberpunkColors, text styles
+│       └── device_type_theme.dart       # Icons/colors per DeviceType
 │
-├── data/                        # Data layer
-│   ├── local/                   # SQLite (drift), shared preferences
-│   │   ├── database/            # Drift DB schema and DAOs
-│   │   └── preferences/         # App settings
-│   ├── remote/                  # External API calls (Whois, OUI, CVE update)
-│   │   ├── api/                 # Retrofit-style Dio clients
-│   │   └── models/              # JSON response models
-│   └── repositories/            # Repository implementations
+├── data/
+│   ├── local/
+│   │   ├── database/
+│   │   │   ├── app_database.dart        # Drift schema: Devices, Ports, Packets, Alerts
+│   │   │   ├── app_database.g.dart      # Drift generated code (do not edit)
+│   │   │   └── database_provider.dart   # appDatabaseProvider (Riverpod)
+│   │   └── oui_repository.dart          # IEEE OUI CSV → Map<prefix, vendor>
+│   └── repositories/
+│       ├── device_repository_impl.dart  # IDeviceRepository → Drift implementation
+│       └── port_repository_impl.dart    # IPortRepository  → Drift implementation
 │
-├── domain/                      # Business logic layer (pure Dart, no Flutter)
-│   ├── entities/                # Core data models (Device, Port, Packet, etc.)
-│   ├── repositories/            # Abstract repository interfaces
-│   └── usecases/                # One class per use case
+├── domain/
+│   ├── entities/
+│   │   ├── alert.dart / alert.freezed.dart
+│   │   ├── alert_type.dart
+│   │   ├── device.dart / device.freezed.dart
+│   │   ├── device_type.dart             # Enum: Router, Phone, Computer, Printer, IoT…
+│   │   ├── network_packet.dart / network_packet.freezed.dart
+│   │   ├── port_result.dart / port_result.freezed.dart
+│   │   ├── port_state.dart              # Enum: open, closed, filtered
+│   │   ├── scan_result.dart / scan_result.freezed.dart
+│   │   └── (more as phases progress)
+│   ├── repositories/
+│   │   ├── i_alert_repository.dart
+│   │   ├── i_device_repository.dart
+│   │   ├── i_packet_repository.dart
+│   │   └── i_port_repository.dart
+│   └── usecases/
+│       ├── ports/
+│       │   └── port_scan_usecase.dart   # TCP connect scan + banner grab + semaphore
+│       ├── scan/
+│       │   ├── scan_lan_usecase.dart    # ARP probe → Stream<Device>
+│       │   ├── classify_device_usecase.dart  # ports+vendor → DeviceType
+│       │   └── os_fingerprint_usecase.dart   # TTL+ports+banner → OsGuess
+│       ├── tools/
+│       │   ├── ping_usecase.dart        # dart_ping wrapper → Stream<PingStats>
+│       │   └── traceroute_usecase.dart  # Process.start tracepath → Stream<TracerouteHop>
+│       └── wifi/
+│           └── wifi_scan_usecase.dart   # WiFiScan → List<WifiNetwork>
 │
-├── presentation/                # UI layer
-│   ├── screens/                 # One folder per screen
+├── presentation/
+│   ├── providers/
+│   │   ├── scan_providers.dart          # scanNotifierProvider, deviceRepositoryProvider
+│   │   └── dashboard_providers.dart     # dashboardStatsProvider
+│   ├── screens/
+│   │   ├── main_scaffold.dart           # BottomNavigationBar shell (5 tabs)
+│   │   ├── splash/
+│   │   │   └── animated_splash_screen.dart
+│   │   ├── onboarding/
+│   │   │   └── permission_screen.dart   # First-run permission request flow
 │   │   ├── dashboard/
+│   │   │   └── dashboard_screen.dart    # Network summary + quick actions
 │   │   ├── scanner/
+│   │   │   ├── scanner_screen.dart      # LAN scan list + radar animation
+│   │   │   └── device_detail_screen.dart  # Per-device info + action buttons
 │   │   ├── port_scanner/
-│   │   ├── packet_analyzer/
-│   │   ├── http_inspector/
-│   │   ├── wifi_analyzer/
-│   │   ├── evil_twin/
-│   │   ├── bluetooth_scanner/
-│   │   ├── vuln_scanner/
-│   │   ├── password_auditor/
-│   │   ├── arp_monitor/
-│   │   ├── traceroute/
-│   │   ├── wol/
-│   │   ├── mdns_browser/
-│   │   ├── reputation/
-│   │   ├── headers_analyzer/
-│   │   └── toolbox/
-│   ├── widgets/                 # Reusable UI components
-│   └── viewmodels/              # BLoC or Riverpod StateNotifiers per screen
+│   │   │   └── port_scanner_screen.dart # Preset selector + live results + OS guess
+│   │   ├── analyze/
+│   │   │   ├── analyze_screen.dart      # Analyze tab — tool cards grid
+│   │   │   └── wifi_analyzer_screen.dart  # AP list + channel congestion chart
+│   │   ├── threats/
+│   │   │   └── threats_screen.dart      # (Phase 5) placeholder
+│   │   └── tools/
+│   │       ├── tools_screen.dart        # Tools tab — tool tiles grid
+│   │       ├── ping_screen.dart         # RTT line chart + stats cards
+│   │       └── traceroute_screen.dart   # Hop list + RTT bars
+│   └── viewmodels/
+│       └── scan_viewmodel.dart
 │
-├── services/                    # Native bridge & background services
-│   ├── root/                    # Root command execution helper
-│   ├── vpn/                     # VpnService integration
-│   ├── notifications/           # Local notification service
-│   └── background/              # WorkManager jobs
+├── services/
+│   ├── arp/
+│   │   └── native_arp_service.dart      # /proc/net/arp reader
+│   ├── permissions/
+│   │   └── permission_service.dart
+│   ├── root/
+│   │   └── root_service.dart            # Root detection → isRootedProvider
+│   └── vpn/
+│       └── vpn_bridge.dart              # VpnService MethodChannel bridge
 │
 └── main.dart
 ```
-
-### State Management: **Riverpod** (flutter_riverpod + riverpod_annotation)
+### State Management: **Riverpod** (flutter_riverpod)
 - `StateNotifierProvider` for scan state machines
 - `StreamProvider` for live packet/ARP feeds
 - `FutureProvider` for one-shot async operations (DNS, Whois, SSL)
@@ -529,7 +566,7 @@ In the scan use case, after each device is confirmed online:
 
 ---
 
-### Phase 3 — Port Scanner, Ping & Traceroute (Sprint 5–6)
+### Phase 3 — Port Scanner, Ping & Traceroute (Sprint 5–6) ✅ COMPLETE
 
 **Goal:** Add per-device and per-IP diagnostic tools: port scanning, continuous ping with charts, traceroute with hop visualization, and basic OS fingerprinting.
 

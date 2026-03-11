@@ -46,3 +46,4 @@ app.*.map.json
 
 comands
 *.ip
+.vscode/phone_ip

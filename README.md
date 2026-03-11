@@ -79,7 +79,7 @@ The vulnerability scanner is **informational only** — no exploitation capabili
 ## 📍 Roadmap
 
 - [x] Project architecture & cyberpunk theme
-- [ ] LAN scanner & device discovery
+- [x] LAN scanner & device discovery
 - [ ] Port scanner & OS detection
 - [ ] Packet analyzer (VpnService + tcpdump)
 - [ ] Threat detection & vulnerability scanner

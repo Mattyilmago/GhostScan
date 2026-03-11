@@ -3,6 +3,7 @@ package com.ghostscan.ghostscan
 import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
+import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -13,9 +14,10 @@ import com.ghostscan.ghostscan.vpn.GhostVpnService
 class MainActivity : FlutterActivity() {
 
     companion object {
-        private const val ARP_CHANNEL     = "com.ghostscan/arp"
-        private const val VPN_CHANNEL     = "com.ghostscan/vpn"
-        private const val VPN_EVT_CHANNEL = "com.ghostscan/vpn_results"
+        private const val ARP_CHANNEL      = "com.ghostscan/arp"
+        private const val VPN_CHANNEL      = "com.ghostscan/vpn"
+        private const val VPN_EVT_CHANNEL  = "com.ghostscan/vpn_results"
+        private const val SETTINGS_CHANNEL = "com.ghostscan/settings"
         private const val VPN_REQUEST_CODE = 1001
 
         init {
@@ -107,6 +109,21 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
 
+                    else -> result.notImplemented()
+                }
+            }
+
+        // ── Settings channel ──────────────────────────────────────────────
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SETTINGS_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "openLocationSettings" -> {
+                        startActivity(
+                            Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             }

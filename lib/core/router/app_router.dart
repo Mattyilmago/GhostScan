@@ -1,15 +1,19 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../presentation/screens/dashboard/dashboard_screen.dart';
-import '../../presentation/screens/scanner/scanner_screen.dart';
-import '../../presentation/screens/scanner/device_detail_screen.dart';
 import '../../domain/entities/device.dart';
 import '../../presentation/screens/analyze/analyze_screen.dart';
-import '../../presentation/screens/threats/threats_screen.dart';
-import '../../presentation/screens/tools/tools_screen.dart';
+import '../../presentation/screens/analyze/wifi_analyzer_screen.dart';
+import '../../presentation/screens/dashboard/dashboard_screen.dart';
 import '../../presentation/screens/main_scaffold.dart';
 import '../../presentation/screens/onboarding/permission_screen.dart';
+import '../../presentation/screens/port_scanner/port_scanner_screen.dart';
+import '../../presentation/screens/scanner/device_detail_screen.dart';
+import '../../presentation/screens/scanner/scanner_screen.dart';
+import '../../presentation/screens/threats/threats_screen.dart';
+import '../../presentation/screens/tools/ping_screen.dart';
+import '../../presentation/screens/tools/tools_screen.dart';
+import '../../presentation/screens/tools/traceroute_screen.dart';
 
 /// Whether the onboarding flow has already been completed.
 /// Overridden in main() before running the app.
@@ -54,6 +58,22 @@ final routerProvider = Provider<GoRouter>((ref) {
                       final device = state.extra as Device;
                       return DeviceDetailScreen(device: device);
                     },
+                    routes: [
+                      GoRoute(
+                        path: 'port-scanner',
+                        builder: (context, state) {
+                          final device = state.extra as Device;
+                          return PortScannerScreen(device: device);
+                        },
+                      ),
+                      GoRoute(
+                        path: 'ping',
+                        builder: (context, state) {
+                          final ip = state.extra as String?;
+                          return PingScreen(initialIp: ip);
+                        },
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -64,6 +84,12 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/analyze',
                 builder: (context, state) => const AnalyzeScreen(),
+                routes: [
+                  GoRoute(
+                    path: 'wifi',
+                    builder: (context, state) => const WifiAnalyzerScreen(),
+                  ),
+                ],
               ),
             ],
           ),
@@ -80,6 +106,22 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/tools',
                 builder: (context, state) => const ToolsScreen(),
+                routes: [
+                  GoRoute(
+                    path: 'ping',
+                    builder: (context, state) {
+                      final ip = state.extra as String?;
+                      return PingScreen(initialIp: ip);
+                    },
+                  ),
+                  GoRoute(
+                    path: 'traceroute',
+                    builder: (context, state) {
+                      final ip = state.extra as String?;
+                      return TracerouteScreen(initialIp: ip);
+                    },
+                  ),
+                ],
               ),
             ],
           ),

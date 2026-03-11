@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/cyberpunk_theme.dart';
 
@@ -52,7 +53,8 @@ class AnalyzeScreen extends StatelessWidget {
       title: 'WiFi Analyzer',
       subtitle: 'Nearby SSIDs · Channel congestion · Signal history',
       color: CyberpunkColors.warning,
-      badge: 'Phase 3',
+      badge: 'Ready',
+      route: '/analyze/wifi',
     ),
     _ToolInfo(
       icon: Icons.cell_tower,
@@ -70,6 +72,7 @@ class _ToolInfo {
   final String subtitle;
   final Color color;
   final String badge;
+  final String? route;
 
   const _ToolInfo({
     required this.icon,
@@ -77,6 +80,7 @@ class _ToolInfo {
     required this.subtitle,
     required this.color,
     required this.badge,
+    this.route,
   });
 }
 
@@ -92,7 +96,7 @@ class _ToolCard extends StatelessWidget {
         color: CyberpunkColors.surface,
         borderRadius: BorderRadius.circular(12),
         child: InkWell(
-          onTap: () {},
+          onTap: tool.route != null ? () => context.push(tool.route!) : null,
           borderRadius: BorderRadius.circular(12),
           child: Container(
             padding: const EdgeInsets.all(16),

@@ -10,8 +10,11 @@ class CyberpunkColors {
   static const Color surfaceVariant = Color(0xFF1A2235);
   static const Color border = Color(0xFF1F2937);
 
-  static const Color primary = Color(0xFF00FFB2); // neon cyan-green
-  static const Color secondary = Color(0xFF7B2FFF); // electric purple
+  static const Color primary = Color(0xFF00FFB2); // neon cyan-green  → 2.4 GHz
+  static const Color secondary = Color(0xFF7B2FFF); // electric purple → 5 GHz
+  static const Color dual = Color(
+    0xFF00D4FF,
+  ); // electric azure      → dual-band
   static const Color warning = Color(0xFFFF6B35); // neon orange
   static const Color danger = Color(0xFFFF3864); // neon red
 
