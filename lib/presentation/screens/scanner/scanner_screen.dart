@@ -1,5 +1,6 @@
 ﻿import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:network_info_plus/network_info_plus.dart';
@@ -499,20 +500,21 @@ class _RadarWidget extends StatelessWidget {
                   : const Duration(milliseconds: 2800),
             ),
         Container(
-          width: active ? 10 : 8,
-          height: active ? 10 : 8,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: CyberpunkColors.primary,
-            boxShadow: active
-                ? [
+          decoration: active
+              ? BoxDecoration(
+                  boxShadow: [
                     BoxShadow(
                       color: CyberpunkColors.primary.withAlpha(120),
-                      blurRadius: 12,
+                      blurRadius: 16,
                       spreadRadius: 2,
                     ),
-                  ]
-                : null,
+                  ],
+                )
+              : null,
+          child: SvgPicture.asset(
+            'assets/icon/ghost_icon.svg',
+            width: active ? 48.0 : 38.0,
+            height: active ? 48.0 : 38.0,
           ),
         ),
         SizedBox(

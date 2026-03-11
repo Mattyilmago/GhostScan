@@ -315,7 +315,7 @@ class _Semaphore {
 // ── Use case ──────────────────────────────────────────────────────────────────
 
 class PortScanUseCase {
-  PortScanUseCase({required IPortRepository repository, this.concurrency = 50})
+  PortScanUseCase({required IPortRepository repository, this.concurrency = 25})
     : _repository = repository;
 
   final IPortRepository _repository;
@@ -331,7 +331,7 @@ class PortScanUseCase {
     required int deviceId,
     required String ip,
     required List<int> ports,
-    Duration timeout = const Duration(milliseconds: 500),
+    Duration timeout = const Duration(milliseconds: 1200),
   }) {
     _cancelled = false;
     final controller = StreamController<PortResult>();

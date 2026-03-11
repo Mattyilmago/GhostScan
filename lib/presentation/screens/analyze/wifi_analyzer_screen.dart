@@ -302,32 +302,68 @@ class _WifiList extends StatelessWidget {
     );
   }
 
+  /// Picks the best non-overlapping 2.4 GHz channel (1, 6 or 11) using a
+  /// weighted interference model: every AP on channel [c] contributes
+  ///   weight = max(0, 1 − |c − candidate| / 5)
+  /// to the candidate's score.  This means APs 1–4 channels away still add
+  /// partial interference, so e.g. ch 3 hurts ch 1 more than ch 6.
   static int _bestChannel24(Map<int, int> counts) {
+    const candidates = [1, 6, 11];
+    double bestScore = double.infinity;
     int best = 1;
-    int minCount = counts[1] ?? 0;
-    for (final ch in [6, 11]) {
-      final c = counts[ch] ?? 0;
-      if (c < minCount) {
-        minCount = c;
-        best = ch;
+
+    for (final cand in candidates) {
+      double score = 0;
+      for (final entry in counts.entries) {
+        final dist = (entry.key - cand).abs();
+        if (dist < 5) {
+          score += entry.value * (1.0 - dist / 5.0);
+        }
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        best = cand;
       }
     }
     return best;
   }
 
+  /// Picks the best non-overlapping 5 GHz channel from the standard UNII-1
+  /// and UNII-3 sets.  5 GHz channels at 20 MHz spacing don't overlap, so
+  /// we first minimise direct AP count; among ties we prefer the channel
+  /// *furthest* from its nearest occupied channel to maximise spectral margin.
   static int? _bestChannel5(Map<int, int> counts) {
     if (counts.isEmpty) return null;
     const preferred = [36, 40, 44, 48, 149, 153, 157, 161];
+    final occupied = counts.keys.toSet();
+
     int? best;
     int minCount = 999;
+    double maxDist = -1;
+
     for (final ch in preferred) {
       final c = counts[ch] ?? 0;
-      if (c < minCount) {
+      final dist = _minDistToOccupied(ch, occupied);
+
+      if (c < minCount || (c == minCount && dist > maxDist)) {
         minCount = c;
+        maxDist = dist;
         best = ch;
       }
     }
     return best ?? counts.keys.first;
+  }
+
+  /// Returns the distance in channel numbers from [ch] to the nearest
+  /// *other* occupied channel, or [double.infinity] when there is none.
+  static double _minDistToOccupied(int ch, Set<int> occupied) {
+    double min = double.infinity;
+    for (final occ in occupied) {
+      if (occ == ch) continue;
+      final d = (occ - ch).abs().toDouble();
+      if (d < min) min = d;
+    }
+    return min;
   }
 }
 

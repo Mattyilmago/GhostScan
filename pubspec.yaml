@@ -12,6 +12,7 @@ dependencies:
     sdk: flutter
 
   cupertino_icons: ^1.0.8
+  flutter_svg: ^2.0.17
 
   # --- State Management ---
   flutter_riverpod: ^2.6.1
@@ -79,9 +80,9 @@ flutter_native_splash:
   image_dark: assets/icon/GhostScan_Icon.png
   android_12:
     color: "#0A0E1A"
-    icon_background_color: "#0A0E1A"
+    icon_background_color: "#00FFB2"
     color_dark: "#0A0E1A"
-    icon_background_color_dark: "#0A0E1A"
+    icon_background_color_dark: "#00FFB2"
   android: true
   ios: false
   web: false

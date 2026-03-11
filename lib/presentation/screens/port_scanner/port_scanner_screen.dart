@@ -151,6 +151,7 @@ class _PortScannerScreenState extends ConsumerState<PortScannerScreen> {
   PortPreset _preset = PortPreset.top100;
   final _fromCtrl = TextEditingController(text: '1');
   final _toCtrl = TextEditingController(text: '1024');
+  bool _showFiltered = false;
 
   @override
   void dispose() {
@@ -291,11 +292,46 @@ class _PortScannerScreenState extends ConsumerState<PortScannerScreen> {
             const SizedBox(height: 8),
           ],
 
-          // ── Results list ───────────────────────────────────────────────
+          // ── Filter toggle ──────────────────────────────────────────────────────────────
+          if (state.filteredCount > 0) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+              child: GestureDetector(
+                onTap: () => setState(() => _showFiltered = !_showFiltered),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _showFiltered ? Icons.visibility : Icons.visibility_off,
+                      size: 14,
+                      color: CyberpunkColors.warning,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      _showFiltered
+                          ? 'Hide filtered'
+                          : 'Show filtered (${state.filteredCount})',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: CyberpunkColors.warning,
+                        fontFamily: 'JetBrainsMono',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+          ],
+
+          // ── Results list ──────────────────────────────────────────────────────────────
           Expanded(
             child: state.results.isEmpty
                 ? _EmptyState(isScanning: state.isScanning, error: state.error)
-                : _PortResultList(results: state.results),
+                : _PortResultList(
+                    results: state.results,
+                    showFiltered: _showFiltered,
+                  ),
           ),
         ],
       ),
@@ -478,21 +514,58 @@ class _RangeField extends StatelessWidget {
 // ── Port results list ─────────────────────────────────────────────────────────
 
 class _PortResultList extends StatelessWidget {
-  const _PortResultList({required this.results});
+  const _PortResultList({required this.results, this.showFiltered = false});
 
   final List<PortResult> results;
+  final bool showFiltered;
 
   @override
   Widget build(BuildContext context) {
-    // Show open ports first, then filtered, then closed
-    final sorted = [...results]
+    // Filter: by default hide filtered ports (they are usually just noise)
+    final visible = showFiltered
+        ? [...results]
+        : results.where((r) => r.state != PortState.filtered).toList();
+
+    // Sort: open → closed → filtered
+    final sorted = visible
       ..sort((a, b) {
         if (a.state == b.state) return a.port.compareTo(b.port);
         if (a.state == PortState.open) return -1;
         if (b.state == PortState.open) return 1;
-        if (a.state == PortState.filtered) return -1;
-        return 1;
+        if (a.state == PortState.closed) return -1;
+        if (b.state == PortState.closed) return 1;
+        return a.port.compareTo(b.port);
       });
+
+    if (sorted.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(
+              Icons.visibility_off,
+              color: CyberpunkColors.warning,
+              size: 32,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'All ports are filtered',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: CyberpunkColors.textSecondary,
+                fontFamily: 'JetBrainsMono',
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Tap "Show filtered" above to see them',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: CyberpunkColors.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     return ListView.builder(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),

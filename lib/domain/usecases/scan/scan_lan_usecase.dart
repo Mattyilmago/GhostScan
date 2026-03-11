@@ -145,17 +145,10 @@ class ScanLanUseCase {
     final semaphore = _Semaphore(_concurrency);
     final emittedMacs = <String, String>{};
 
-    // ── Phase 1: ARP warm-up (UDP + TCP) ─────────────────────────────────
-    // Snapshot what the kernel already knows (router, ADB-PC, etc.).
-    final preArp = await _readArpTable();
-    _log.d('[LAN] preArp: ${preArp.length} entries → $preArp');
-
-    // Method A: UDP datagram to every IP (fire & ignore).
-    // A UDP send is handed to the kernel synchronously; the kernel MUST resolve
-    // the destination MAC via ARP before it can transmit the datagram.
-    // Unlike TCP, there is no connect handshake and no FD hold-time — all 254
-    // datagrams are passed to the kernel in microseconds, triggering 254 ARP
-    // broadcasts in one shot.  This is the approach used by Fing-like tools.
+    // ── Phase 1: UDP warm-up ──────────────────────────────────────────────
+    // Broadcast UDP datagrams to every IP to trigger ARP resolution in the
+    // kernel neighbour table.  No read-back needed — the kernel does the ARP
+    // work regardless of whether we can see the cache.
     try {
       final udpSock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       final dummy = Uint8List(1);
@@ -167,52 +160,54 @@ class ScanLanUseCase {
       udpSock.close();
       _log.d('[LAN] UDP warm-up sent to ${ipSet.length} IPs');
     } catch (e) {
-      _log.w('[LAN] UDP warm-up failed: $e — falling back to TCP only');
+      _log.w('[LAN] UDP warm-up failed: $e — skipped');
     }
 
-    // Method B: TCP connect to port 80 — belt-and-suspenders for hosts that
-    // filter UDP datagrams at the network level.
-    await Future.wait(ipSet.map((ip) => _tryPort(ip, _warmPort, timeout: 150)));
-    _log.d('[LAN] TCP warm-up complete');
+    // ── Phase 2+3: ARP poll (root only) ───────────────────────────────────
+    // Android 10+ SELinux blocks /proc/net/arp reads and SIOCGARP ioctl for
+    // untrusted_app — every attempt returns {} and emits AVC denied audit logs.
+    // Without root the entire poll phase is skipped; discovery falls through
+    // to Phase 4 TCP probe immediately.
+    if (_suPath != null) {
+      final preArp = await _readArpTable();
+      _log.d('[LAN] preArp: ${preArp.length} entries → $preArp');
 
-    // ── Phase 2+3: Poll ARP table during settle ───────────────────────────
-    // Instead of a single read after 2 500 ms, poll every 400 ms.
-    //
-    // On OEM builds (Realme, Xiaomi, OPPO, OnePlus) that do NOT enforce the
-    // per-app network namespace isolation introduced in AOSP Android 10,
-    // /proc/net/arp is world-readable and ARP entries typically appear within
-    // 200–400 ms of the warm-up.  Polling lets us emit those devices
-    // immediately rather than forcing the full 2 500 ms wait.
-    //
-    // On strict devices (Pixel, Samsung with full AOSP isolation) every poll
-    // returns {} — no harm done, work falls through to Phase 4 TCP probe.
-    const pollInterval = Duration(milliseconds: 400);
-    const maxWait = Duration(milliseconds: 2500);
-    var waited = Duration.zero;
-    final arpAccum = <String, String>{...preArp};
-
-    while (waited < maxWait) {
-      await Future.delayed(pollInterval);
-      waited += pollInterval;
-      if (sink.isClosed) return;
-
-      final snapshot = await _readArpTable();
-      _log.d(
-        '[LAN] poll ${waited.inMilliseconds}ms: ${snapshot.length} ARP entries → $snapshot',
+      // Extra TCP warm-up provides ARP stimulation on rooted devices where
+      // we can actually read the ARP table back.
+      await Future.wait(
+        ipSet.map((ip) => _tryPort(ip, _warmPort, timeout: 150)),
       );
-      arpAccum.addAll(snapshot); // accumulate across polls
+      _log.d('[LAN] TCP warm-up complete');
 
-      final fresh = snapshot.keys
-          .where((ip) => ipSet.contains(ip) && !emittedMacs.containsKey(ip))
-          .toList();
-      if (fresh.isNotEmpty) {
-        await Future.wait(
-          fresh.map(
-            (ip) => semaphore.run(
-              () => _buildAndEmit(ip, snapshot[ip]!, sink, emittedMacs),
-            ),
-          ),
+      const pollInterval = Duration(milliseconds: 400);
+      const maxWait = Duration(milliseconds: 2500);
+      var waited = Duration.zero;
+      final arpAccum = <String, String>{...preArp};
+
+      while (waited < maxWait) {
+        await Future.delayed(pollInterval);
+        waited += pollInterval;
+        if (sink.isClosed) return;
+
+        final snapshot = await _readArpTable();
+        _log.d(
+          '[LAN] poll ${waited.inMilliseconds}ms: '
+          '${snapshot.length} ARP entries → $snapshot',
         );
+        arpAccum.addAll(snapshot);
+
+        final fresh = snapshot.keys
+            .where((ip) => ipSet.contains(ip) && !emittedMacs.containsKey(ip))
+            .toList();
+        if (fresh.isNotEmpty) {
+          await Future.wait(
+            fresh.map(
+              (ip) => semaphore.run(
+                () => _buildAndEmit(ip, snapshot[ip]!, sink, emittedMacs),
+              ),
+            ),
+          );
+        }
       }
     }
     if (sink.isClosed) return;
@@ -236,35 +231,47 @@ class ScanLanUseCase {
     _log.d('[LAN] Phase4: ${aliveIps.length} alive IPs found → $aliveIps');
 
     if (aliveIps.isNotEmpty) {
-      await Future.delayed(const Duration(milliseconds: 800));
-      if (sink.isClosed) return;
-      final arp2 = await _readArpTable();
-      // Try native ioctl(SIOCGARP) on confirmed-alive IPs.
-      // Works on Android 10+ where SELinux blocks /proc/net/arp file reads
-      // but permits socket-level ioctl for untrusted_app.
-      final nativeMacs2 = await NativeArpService.queryMacs(aliveIps);
-      _log.d(
-        '[LAN] Phase4 native ARP: ${nativeMacs2.length} entries → $nativeMacs2',
-      );
-      final merged2 = {...arp2, ...nativeMacs2};
-      _log.d(
-        '[LAN] Phase4 post-wait ARP: ${merged2.length} entries → $merged2',
-      );
-      final tcpFound = <String>{
-        ...aliveIps,
-        ...merged2.keys.where(ipSet.contains),
-      }.where((ip) => !emittedMacs.containsKey(ip));
-      await Future.wait(
-        tcpFound.map(
-          (ip) => semaphore.run(
-            () => _buildAndEmit(ip, merged2[ip] ?? '', sink, emittedMacs),
+      if (_suPath != null) {
+        // Root: wait for ARP replies, then resolve MAC addresses.
+        await Future.delayed(const Duration(milliseconds: 800));
+        if (sink.isClosed) return;
+        final arp2 = await _readArpTable();
+        final nativeMacs2 = await NativeArpService.queryMacs(aliveIps);
+        _log.d(
+          '[LAN] Phase4 native ARP: ${nativeMacs2.length} entries → $nativeMacs2',
+        );
+        final merged2 = {...arp2, ...nativeMacs2};
+        _log.d(
+          '[LAN] Phase4 post-wait ARP: ${merged2.length} entries → $merged2',
+        );
+        final tcpFound = <String>{
+          ...aliveIps,
+          ...merged2.keys.where(ipSet.contains),
+        }.where((ip) => !emittedMacs.containsKey(ip));
+        await Future.wait(
+          tcpFound.map(
+            (ip) => semaphore.run(
+              () => _buildAndEmit(ip, merged2[ip] ?? '', sink, emittedMacs),
+            ),
           ),
-        ),
-      );
+        );
+      } else {
+        // No root: emit all TCP-alive IPs immediately with empty MAC.
+        // Vendor/classification will be partial (no OUI lookup possible).
+        final toEmit = aliveIps
+            .where((ip) => !emittedMacs.containsKey(ip))
+            .toList();
+        await Future.wait(
+          toEmit.map(
+            (ip) =>
+                semaphore.run(() => _buildAndEmit(ip, '', sink, emittedMacs)),
+          ),
+        );
+      }
     }
 
     // ── Phase VPN: SSDP enrichment via GhostVpnService ──────────────────
-    // Started in parallel with Phase 5 (which waits 8 s anyway).
+    // Started in parallel with Phase 5 (root) or replaces it (no-root).
     // The VPN service broadcasts SSDP M-SEARCH on the LAN and collects
     // unicast replies that contain a SERVER string identifying the device
     // model/OS.  Routers, Windows PCs, smart TVs and any UPnP-capable device
@@ -276,9 +283,6 @@ class ScanLanUseCase {
     if (_vpnReady) {
       final parts = localIp.split('.');
       final subnet = '${parts[0]}.${parts[1]}.${parts[2]}.0';
-      // Include ALL discovered IPs (ARP phases + TCP phase), not just the
-      // TCP-alive subset, so devices found via ARP in Phase 2/3 also get
-      // SSDP/NetBIOS/mDNS enrichment.
       final vpnSub = VpnBridge.startScan(
         subnet: subnet,
         aliveIps: {...aliveIps, ...emittedMacs.keys}.toList(),
@@ -288,58 +292,97 @@ class ScanLanUseCase {
         if (r.type == VpnResultType.netbios) netbiosData.addAll(r.data);
         if (r.type == VpnResultType.mdns) mdnsData.addAll(r.data);
       }, onError: (_) {});
-      _log.d('[LAN] VPN SSDP+NetBIOS+mDNS started (concurrent with Phase 5).');
+      _log.d('[LAN] VPN SSDP+NetBIOS+mDNS started.');
     }
 
-    // ── Phase 5: Silent pass (+8 s) ───────────────────────────────────────
-    // Re-warm MAC-less entries AND IPs never found at all.
-    // Phones in Android Doze keep their WiFi radio off for several seconds at
-    // a time (DTIM interval).  Phase 1 + Phase 4 probes may arrive exactly
-    // during the radio-off window.  After 8+ s the phone has had many DTIM
-    // wake cycles, so a second probe here is very likely to succeed.
-    await Future.delayed(const Duration(seconds: 8));
-    if (sink.isClosed) return;
-
-    final macless = emittedMacs.entries
-        .where((e) => e.value.isEmpty && ipSet.contains(e.key))
-        .map((e) => e.key)
-        .toList();
-    // IPs that were never emitted at all (missed Phase 3 + Phase 4).
-    final neverFound = ipSet
-        .where((ip) => !emittedMacs.containsKey(ip))
-        .toList();
-
-    final toRewarm = [...macless, ...neverFound];
-    if (toRewarm.isNotEmpty) {
-      await Future.wait(toRewarm.map((ip) => _tryPort(ip, _warmPort)));
-      await Future.delayed(const Duration(milliseconds: 1500));
+    // ── Phase 5: Silent pass — root only ─────────────────────────────────
+    // Without root, Phase 4 already probed every IP with _isAlive. A second
+    // pass would just repeat the same TCP probe on already-failing IPs, and
+    // on corporate/NAT networks the router sends TCP RST for non-existent IPs
+    // causing false positives.  Skip Phase 5 entirely on no-root.
+    //
+    // With root, ARP entries for Doze-sleeping phones may appear after 8 s
+    // because the device eventually wakes up and responds to the Phase 1 ARP.
+    if (_suPath != null) {
+      await Future.delayed(const Duration(seconds: 8));
       if (sink.isClosed) return;
-    }
 
-    final arp3 = await _readArpTable();
-    // Retry native ioctl for MAC-less entries on the silent pass.
-    final nativeMacs3 = await NativeArpService.queryMacs(macless);
-    _log.d(
-      '[LAN] Phase5 native ARP: ${nativeMacs3.length} entries → $nativeMacs3',
-    );
-    final merged3 = {...arp3, ...nativeMacs3};
+      final macless = emittedMacs.entries
+          .where((e) => e.value.isEmpty && ipSet.contains(e.key))
+          .map((e) => e.key)
+          .toList();
+      final neverFound = ipSet
+          .where((ip) => !emittedMacs.containsKey(ip))
+          .toList();
 
-    for (final ip in macless) {
-      final mac = merged3[ip] ?? '';
-      if (mac.isEmpty) continue;
-      await _buildAndEmit(ip, mac, sink, emittedMacs);
-    }
+      // Rewarm only MAC-less entries (not all 254 IPs — that floods the router).
+      if (macless.isNotEmpty) {
+        await Future.wait(macless.map((ip) => _tryPort(ip, _warmPort)));
+        await Future.delayed(const Duration(milliseconds: 1500));
+        if (sink.isClosed) return;
+      }
 
-    final newIps = merged3.keys
-        .where((ip) => ipSet.contains(ip) && !emittedMacs.containsKey(ip))
-        .toList();
-    await Future.wait(
-      newIps.map(
-        (ip) => semaphore.run(
-          () => _buildAndEmit(ip, merged3[ip] ?? '', sink, emittedMacs),
+      final arp3 = await _readArpTable();
+      final nativeMacs3 = await NativeArpService.queryMacs(macless);
+      _log.d(
+        '[LAN] Phase5 native ARP: ${nativeMacs3.length} entries → $nativeMacs3',
+      );
+      final merged3 = {...arp3, ...nativeMacs3};
+
+      for (final ip in macless) {
+        final mac = merged3[ip] ?? '';
+        if (mac.isEmpty) continue;
+        await _buildAndEmit(ip, mac, sink, emittedMacs);
+      }
+
+      final newIps = merged3.keys
+          .where((ip) => ipSet.contains(ip) && !emittedMacs.containsKey(ip))
+          .toList();
+      await Future.wait(
+        newIps.map(
+          (ip) => semaphore.run(
+            () => _buildAndEmit(ip, merged3[ip] ?? '', sink, emittedMacs),
+          ),
         ),
-      ),
-    );
+      );
+
+      // Also re-probe neverFound IPs via TCP (root path only).
+      final stillMissing = neverFound
+          .where((ip) => !emittedMacs.containsKey(ip))
+          .toList();
+      if (stillMissing.isNotEmpty) {
+        final aliveIps2 = <String>{};
+        await Future.wait(
+          stillMissing.map(
+            (ip) => semaphore.run(() async {
+              if (await _isAlive(ip)) aliveIps2.add(ip);
+            }),
+          ),
+        );
+        if (aliveIps2.isNotEmpty) {
+          final arp4 = await _readArpTable();
+          final nativeMacs4 = await NativeArpService.queryMacs(aliveIps2);
+          final merged4 = {...arp4, ...nativeMacs4};
+          await Future.wait(
+            aliveIps2
+                .where((ip) => !emittedMacs.containsKey(ip))
+                .map(
+                  (ip) => semaphore.run(
+                    () =>
+                        _buildAndEmit(ip, merged4[ip] ?? '', sink, emittedMacs),
+                  ),
+                ),
+          );
+        }
+      }
+    } else {
+      // No root: give VPN a short window to collect SSDP/NetBIOS/mDNS data,
+      // then move straight to enrichment.  No re-probe needed.
+      if (_vpnReady) {
+        await Future.delayed(const Duration(seconds: 3));
+        if (sink.isClosed) return;
+      }
+    }
 
     // ── Phase VPN post-settle: apply SSDP + NetBIOS + mDNS enrichment ──────
     // Merge all VPN discovery data into a single enrichment pass per IP.
