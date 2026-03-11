@@ -1,6 +1,7 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:network_info_plus/network_info_plus.dart';
@@ -499,24 +500,7 @@ class _RadarWidget extends StatelessWidget {
                   ? const Duration(milliseconds: 1600)
                   : const Duration(milliseconds: 2800),
             ),
-        Container(
-          decoration: active
-              ? BoxDecoration(
-                  boxShadow: [
-                    BoxShadow(
-                      color: CyberpunkColors.primary.withAlpha(120),
-                      blurRadius: 16,
-                      spreadRadius: 2,
-                    ),
-                  ],
-                )
-              : null,
-          child: SvgPicture.asset(
-            'assets/icon/ghost_icon.svg',
-            width: active ? 48.0 : 38.0,
-            height: active ? 48.0 : 38.0,
-          ),
-        ),
+        _GhostWidget(active: active),
         SizedBox(
           width: 180,
           height: 180,
@@ -547,6 +531,254 @@ class _CrosshairPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_CrosshairPainter oldDelegate) => false;
+}
+
+// ─── Animated ghost widget ────────────────────────────────────────────────────
+
+class _GhostWidget extends StatefulWidget {
+  const _GhostWidget({required this.active});
+
+  final bool active;
+
+  @override
+  State<_GhostWidget> createState() => _GhostWidgetState();
+}
+
+class _GhostWidgetState extends State<_GhostWidget>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _legCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _legCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1200),
+    );
+    if (widget.active) _legCtrl.repeat();
+  }
+
+  @override
+  void didUpdateWidget(_GhostWidget old) {
+    super.didUpdateWidget(old);
+    if (widget.active && !old.active) {
+      _legCtrl.repeat();
+    } else if (!widget.active && old.active) {
+      _legCtrl.stop();
+      _legCtrl.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _legCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 400),
+      curve: Curves.easeOut,
+      width: widget.active ? 52.0 : 38.0,
+      height: widget.active ? 52.0 : 38.0,
+      decoration: widget.active
+          ? BoxDecoration(
+              boxShadow: [
+                BoxShadow(
+                  color: CyberpunkColors.primary.withAlpha(120),
+                  blurRadius: 18,
+                  spreadRadius: 3,
+                ),
+              ],
+            )
+          : null,
+      child: AnimatedBuilder(
+        animation: _legCtrl,
+        builder: (_, __) => CustomPaint(
+          painter: _GhostPainter(
+            legAnim: _legCtrl.value,
+            active: widget.active,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _GhostPainter extends CustomPainter {
+  const _GhostPainter({required this.legAnim, required this.active});
+
+  final double legAnim;
+  final bool active;
+
+  // SVG viewBox: minX=240, minY=185, width=544, height=650
+  static const double _vX = 240, _vY = 185, _vW = 544, _vH = 650;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Uniform scale so the ghost never stretches (viewBox is 544×650, not square).
+    final scale = math.min(size.width / _vW, size.height / _vH);
+    final offsetX = (size.width - _vW * scale) / 2;
+    final offsetY = (size.height - _vH * scale) / 2;
+    canvas.save();
+    canvas.translate(offsetX - _vX * scale, offsetY - _vY * scale);
+    canvas.scale(scale, scale);
+    _drawBody(canvas);
+    _drawEyes(canvas);
+    _drawMouth(canvas);
+    canvas.restore();
+  }
+
+  void _drawBody(Canvas canvas) {
+    // ── Tuneable variables ────────────────────────────────────────────────────
+    // amp       : how many SVG units each leg tip travels up/down.
+    //             At 52 px rendered size (scale ≈ 0.08):  40 ≈ 3.2 px travel.
+    //             Raise it for a more dramatic wiggle, lower for a subtler one.
+    const double amp = 20.0;
+    //
+    // speed (AnimationController.duration in _GhostWidgetState):
+    //             Currently 1200 ms per full cycle. Change it there.
+    //
+    // phaseStep  : how many radians separate adjacent legs.
+    //             2π/8 = one full wave spread across all 8 legs (smooth wave).
+    //             π/4 same thing written differently.
+    //             Larger value = tighter / more chaotic wave.
+    const double phaseStep = 2 * math.pi / 8; // = π/4
+    // ─────────────────────────────────────────────────────────────────────────
+
+    final t = active ? legAnim * 2 * math.pi : 0.0;
+
+    // Each leg i is offset by i*phaseStep → smooth sinusoidal wave left→right.
+    double wave(int i) => active ? amp * math.sin(t + i * phaseStep) : 0.0;
+
+    const tipXs = [375.0, 422.0, 468.0, 512.0, 556.0, 602.0, 649.0, 694.0];
+    const tipYs = [760.0, 760.0, 760.0, 808.0, 760.0, 760.0, 760.0, 760.0];
+    const ctrlXs = [352.0, 398.0, 445.0, 491.0, 533.0, 579.0, 625.0, 672.0];
+    const ctrlYs = [712.0, 808.0, 712.0, 808.0, 808.0, 712.0, 808.0, 712.0];
+
+    final path = Path()
+      ..moveTo(512, 210)
+      ..cubicTo(372, 210, 265, 318, 265, 462)
+      ..lineTo(265, 755)
+      // Left outer bump: (292,787) is the leftmost tip — animate it with leg-0.
+      ..quadraticBezierTo(265, 787 + wave(0) * 0.7, 292, 787 + wave(0) * 0.8)
+      // Transition into leg-0: ctrl and endpoint both follow leg-0.
+      ..quadraticBezierTo(319, 787 + wave(0) * 0.4, 330, 760 + wave(0) * 0.5)
+      ..quadraticBezierTo(
+        ctrlXs[0],
+        ctrlYs[0] + wave(0),
+        tipXs[0],
+        tipYs[0] + wave(0),
+      )
+      ..quadraticBezierTo(
+        ctrlXs[1],
+        ctrlYs[1] + wave(1),
+        tipXs[1],
+        tipYs[1] + wave(1),
+      )
+      ..quadraticBezierTo(
+        ctrlXs[2],
+        ctrlYs[2] + wave(2),
+        tipXs[2],
+        tipYs[2] + wave(2),
+      )
+      ..quadraticBezierTo(
+        ctrlXs[3],
+        ctrlYs[3] + wave(3),
+        tipXs[3],
+        tipYs[3] + wave(3),
+      )
+      ..quadraticBezierTo(
+        ctrlXs[4],
+        ctrlYs[4] + wave(4),
+        tipXs[4],
+        tipYs[4] + wave(4),
+      )
+      ..quadraticBezierTo(
+        ctrlXs[5],
+        ctrlYs[5] + wave(5),
+        tipXs[5],
+        tipYs[5] + wave(5),
+      )
+      ..quadraticBezierTo(
+        ctrlXs[6],
+        ctrlYs[6] + wave(6),
+        tipXs[6],
+        tipYs[6] + wave(6),
+      )
+      ..quadraticBezierTo(
+        ctrlXs[7],
+        ctrlYs[7] + wave(7),
+        tipXs[7],
+        tipYs[7] + wave(7),
+      )
+      // Transition after leg-7: ctrl follows leg-7, endpoint (732,787) animated.
+      ..quadraticBezierTo(705, 787 + wave(7) * 0.4, 732, 787 + wave(7) * 0.6)
+      // Right outer bump: ctrl follows leg-7 at 20 % so it tapers to the body.
+      ..quadraticBezierTo(759, 787 + wave(7) * 0.2, 759, 755)
+      ..lineTo(759, 462)
+      ..cubicTo(759, 318, 652, 210, 512, 210)
+      ..close();
+
+    if (active) {
+      // Outer glow pass
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = CyberpunkColors.primary.withAlpha(140)
+          ..style = PaintingStyle.fill
+          ..maskFilter = const MaskFilter.blur(BlurStyle.outer, 10),
+      );
+    }
+
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = CyberpunkColors.primary
+        ..style = PaintingStyle.fill,
+    );
+  }
+
+  void _drawEyes(Canvas canvas) {
+    final white = Paint()..color = const Color(0xFFFFFFFF);
+    final black = Paint()..color = const Color(0xFF000000);
+    // Left eye
+    canvas.drawOval(
+      Rect.fromCenter(center: const Offset(445, 468), width: 80, height: 100),
+      white,
+    );
+    canvas.drawOval(
+      Rect.fromCenter(center: const Offset(458, 482), width: 32, height: 40),
+      black,
+    );
+    // Right eye
+    canvas.drawOval(
+      Rect.fromCenter(center: const Offset(579, 468), width: 80, height: 100),
+      white,
+    );
+    canvas.drawOval(
+      Rect.fromCenter(center: const Offset(592, 482), width: 32, height: 40),
+      black,
+    );
+  }
+
+  void _drawMouth(Canvas canvas) {
+    canvas.drawPath(
+      Path()
+        ..moveTo(462, 598)
+        ..quadraticBezierTo(512, 635, 562, 598),
+      Paint()
+        ..color = const Color(0xFF000000)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 6
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_GhostPainter old) =>
+      old.legAnim != legAnim || old.active != active;
 }
 
 // ─── VPN permission banner ──────────────────────────────────────────────────────

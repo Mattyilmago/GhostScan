@@ -20,170 +20,130 @@ class TracerouteHop {
   final bool isTimeout;
   final bool isDestination;
 
-  String get displayIp => ip ?? '*';
+  String get displayIp => ip ?? (hostname ?? '*');
   String get displayRtt =>
       rttMs != null ? '${rttMs!.toStringAsFixed(1)} ms' : '*';
 }
 
-/// Runs a traceroute to [target] by trying system binaries:
-/// 1. `/system/bin/tracepath -n <target>` (available on most Android)
-/// 2. `/system/bin/traceroute -n <target>` (available on some Android)
+/// Implements traceroute on Android without root.
 ///
-/// If neither binary exists, emits a single error hop and closes.
-/// All output is parsed line-by-line and emitted as [TracerouteHop] objects.
+/// Strategy: for each TTL value (1…maxHops), run:
+///   /system/bin/ping -c 1 -W 3 -t <TTL> <resolvedIP>
+///
+/// When the packet's TTL drops to 0 at a router, that router sends ICMP
+/// Time Exceeded back — which ping prints as:
+///   "From X.X.X.X: icmp_seq=1 Time to live exceeded"
+/// giving us the intermediate hop IP without raw-socket / root privileges.
+///
+/// When the destination is reached, ping prints the normal echo reply:
+///   "64 bytes from X.X.X.X: icmp_seq=1 ttl=N time=X ms"
 class TracerouteUseCase {
-  Process? _process;
+  bool _cancelled = false;
+  Process? _current;
 
   void cancel() {
-    _process?.kill();
-    _process = null;
+    _cancelled = true;
+    _current?.kill();
+    _current = null;
   }
 
-  Stream<TracerouteHop> trace(String target, {int maxHops = 20}) async* {
-    final binaries = [
-      '/system/bin/tracepath',
-      '/system/bin/traceroute',
-      '/bin/tracepath',
-      '/usr/bin/tracepath',
-      '/usr/bin/traceroute',
-    ];
+  Stream<TracerouteHop> trace(String target, {int maxHops = 30}) async* {
+    _cancelled = false;
 
-    String? cmd;
-    for (final path in binaries) {
-      if (File(path).existsSync()) {
-        cmd = path;
-        break;
+    // Resolve hostname → IPv4 once so the ping binary gets a bare IP.
+    var resolvedIp = target;
+    if (!RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(target)) {
+      try {
+        final addrs = await InternetAddress.lookup(
+          target,
+          type: InternetAddressType.IPv4,
+        );
+        if (addrs.isNotEmpty) resolvedIp = addrs.first.address;
+      } catch (_) {
+        // Keep original; ping will attempt resolution itself.
       }
     }
 
-    if (cmd == null) {
-      yield TracerouteHop(
-        hopNumber: 0,
-        isTimeout: true,
-        hostname: 'tracepath / traceroute not available on this device.',
-      );
-      return;
+    int consecutiveTimeouts = 0;
+    for (int ttl = 1; ttl <= maxHops && !_cancelled; ttl++) {
+      final hop = await _probe(ttl, resolvedIp);
+      yield hop;
+
+      if (hop.isDestination) break;
+
+      if (hop.isTimeout) {
+        consecutiveTimeouts++;
+        if (consecutiveTimeouts >= 5) break; // target unreachable
+      } else {
+        consecutiveTimeouts = 0;
+      }
     }
+  }
 
-    final isTracepath = cmd.contains('tracepath');
-    final args = isTracepath
-        ? ['-m', '$maxHops', '-n', target]
-        : ['-m', '$maxHops', '-n', '-w', '2', target];
-
+  Future<TracerouteHop> _probe(int ttl, String targetIp) async {
+    final sw = Stopwatch()..start();
     try {
-      _process = await Process.start(cmd, args);
+      _current = await Process.start('/system/bin/ping', [
+        '-c',
+        '1',
+        '-W',
+        '3',
+        '-t',
+        '$ttl',
+        targetIp,
+      ]);
 
-      // Parse stdout line by line
-      await for (final line
-          in _process!.stdout
-              .transform(utf8.decoder)
-              .transform(const LineSplitter())) {
-        final hop = isTracepath
-            ? _parseTracepathLine(line)
-            : _parseTracerouteLine(line);
-        if (hop != null) yield hop;
+      // Collect stdout + stderr (Android ping may use either).
+      final buf = StringBuffer();
+      await Future.wait([
+        _current!.stdout.transform(utf8.decoder).forEach(buf.write),
+        _current!.stderr.transform(utf8.decoder).forEach(buf.write),
+      ]);
+      await _current!.exitCode;
+      sw.stop();
+
+      if (_cancelled) return TracerouteHop(hopNumber: ttl, isTimeout: true);
+
+      final out = buf.toString();
+
+      // ── Intermediate hop: ICMP Time Exceeded ───────────────────────────
+      // "From 10.0.0.1: icmp_seq=1 Time to live exceeded"
+      final ttlMatch = RegExp(
+        r'[Ff]rom ([\d.]+)[^:]*:.*[Tt]ime to live exceeded',
+      ).firstMatch(out);
+      if (ttlMatch != null) {
+        return TracerouteHop(
+          hopNumber: ttl,
+          ip: ttlMatch.group(1),
+          rttMs: sw.elapsedMilliseconds.toDouble(),
+        );
       }
-    } on ProcessException catch (e) {
-      yield TracerouteHop(
-        hopNumber: 0,
-        isTimeout: true,
-        hostname: 'Error: ${e.message}',
-      );
-    } catch (e) {
-      yield TracerouteHop(hopNumber: 0, isTimeout: true, hostname: 'Error: $e');
+
+      // ── Destination reached: echo reply ────────────────────────────────
+      // "64 bytes from 142.250.185.46: icmp_seq=1 ttl=118 time=14.1 ms"
+      final replyMatch = RegExp(
+        r'\d+ bytes from ([\d.]+).*time=([\d.]+)',
+      ).firstMatch(out);
+      if (replyMatch != null) {
+        return TracerouteHop(
+          hopNumber: ttl,
+          ip: replyMatch.group(1),
+          rttMs:
+              double.tryParse(replyMatch.group(2) ?? '') ??
+              sw.elapsedMilliseconds.toDouble(),
+          isDestination: true,
+        );
+      }
+
+      return TracerouteHop(hopNumber: ttl, isTimeout: true);
+    } on ProcessException {
+      sw.stop();
+      return TracerouteHop(hopNumber: ttl, isTimeout: true);
+    } catch (_) {
+      sw.stop();
+      return TracerouteHop(hopNumber: ttl, isTimeout: true);
     } finally {
-      _process = null;
+      _current = null;
     }
-  }
-
-  // ── Parsers ───────────────────────────────────────────────────────────────
-
-  /// Parses a `tracepath -n` output line.
-  ///
-  /// Examples:
-  ///   ` 1:  192.168.1.1          2.341ms`
-  ///   ` 2:  10.0.0.1            15.345ms`
-  ///   ` 3:  no reply`
-  ///   ` 4:  [LOCALHOST]`
-  ///   `     Resume: pmtu 1500`
-  static TracerouteHop? _parseTracepathLine(String line) {
-    line = line.trim();
-    if (line.isEmpty ||
-        line.startsWith('Resume') ||
-        line.startsWith('pmtu') ||
-        line.startsWith('LOCALHOST')) {
-      return null;
-    }
-
-    // Match hop number at start: "N:"
-    final hopMatch = RegExp(r'^(\d+):').firstMatch(line);
-    if (hopMatch == null) return null;
-
-    final hopNum = int.parse(hopMatch.group(1)!);
-    final rest = line.substring(hopMatch.end).trim();
-
-    if (rest.isEmpty || rest.startsWith('no reply') || rest == '*') {
-      return TracerouteHop(hopNumber: hopNum, isTimeout: true);
-    }
-
-    // Extract IP and RTT: "192.168.1.1   2.341ms"
-    final ipMatch = RegExp(
-      r'([\d.]+|[0-9a-fA-F:]+)\s+([\d.]+)\s*ms',
-    ).firstMatch(rest);
-    if (ipMatch != null) {
-      return TracerouteHop(
-        hopNumber: hopNum,
-        ip: ipMatch.group(1),
-        rttMs: double.tryParse(ipMatch.group(2) ?? ''),
-      );
-    }
-
-    // IP without RTT
-    final ipOnlyMatch = RegExp(r'([\d.]+)').firstMatch(rest);
-    if (ipOnlyMatch != null) {
-      return TracerouteHop(hopNumber: hopNum, ip: ipOnlyMatch.group(1));
-    }
-
-    return TracerouteHop(hopNumber: hopNum, isTimeout: true);
-  }
-
-  /// Parses a `traceroute -n` output line.
-  ///
-  /// Examples:
-  ///   ` 1  192.168.1.1   1.234 ms  1.123 ms  1.456 ms`
-  ///   ` 2  * * *`
-  ///   ` 3  10.0.0.1  15.234 ms  * 14.987 ms`
-  static TracerouteHop? _parseTracerouteLine(String line) {
-    line = line.trim();
-    if (line.isEmpty || line.startsWith('traceroute')) return null;
-
-    // hop number at start: "N  ..."
-    final hopMatch = RegExp(r'^(\d+)\s+').firstMatch(line);
-    if (hopMatch == null) return null;
-
-    final hopNum = int.parse(hopMatch.group(1)!);
-    final rest = line.substring(hopMatch.end).trim();
-
-    // All stars = timeout
-    if (RegExp(r'^[\s*]+$').hasMatch(rest)) {
-      return TracerouteHop(hopNumber: hopNum, isTimeout: true);
-    }
-
-    // Extract IP and first RTT
-    final ipRttMatch = RegExp(r'([\d.]+)\s+([\d.]+)\s*ms').firstMatch(rest);
-    if (ipRttMatch != null) {
-      return TracerouteHop(
-        hopNumber: hopNum,
-        ip: ipRttMatch.group(1),
-        rttMs: double.tryParse(ipRttMatch.group(2) ?? ''),
-      );
-    }
-
-    final ipOnlyMatch = RegExp(r'([\d.]+)').firstMatch(rest);
-    return TracerouteHop(
-      hopNumber: hopNum,
-      ip: ipOnlyMatch?.group(1),
-      isTimeout: ipOnlyMatch == null,
-    );
   }
 }

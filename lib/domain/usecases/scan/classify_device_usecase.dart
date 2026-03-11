@@ -11,6 +11,8 @@ DeviceType classifyDevice({
   String? vendor,
   String? hostname,
   String? ip,
+  bool isGateway = false,
+  bool isLocalDevice = false,
   String? ssdpInfo,
   String? netbiosInfo,
   String? mdnsInfo,
@@ -21,6 +23,12 @@ DeviceType classifyDevice({
   final s = ssdpInfo?.toLowerCase() ?? '';
   final n = netbiosInfo?.toLowerCase() ?? '';
   final m = mdnsInfo?.toLowerCase() ?? '';
+
+  // ── Gateway: definitive — this device IS the network router ──────────────
+  if (isGateway) return DeviceType.router;
+
+  // ── Local device: definitively the phone/tablet running the app ──────────
+  if (isLocalDevice) return DeviceType.phone;
 
   // ── NetBIOS: strongest signal — only Windows/Samba machines respond ───────
   // Format: "PCNAME (WORKGROUP)" or "PCNAME (WORKGROUP)\nWindows 10 Pro"

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../../core/theme/cyberpunk_theme.dart';
 import '../../../services/root/root_service.dart';
@@ -26,9 +27,21 @@ class DashboardScreen extends ConsumerWidget {
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
                 child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: SvgPicture.asset(
+                        'assets/icon/ghost_icon.svg',
+                        width: 44,
+                        height: 44,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Text(
                           'GHOST',
@@ -73,13 +86,7 @@ class DashboardScreen extends ConsumerWidget {
             ),
 
             // ── Root mode banner ───────────────────────────────────────
-            SliverToBoxAdapter(
-              child: isRooted.when(
-                data: (rooted) => _RootBanner(isRooted: rooted),
-                loading: () => const SizedBox.shrink(),
-                error: (_, _) => const SizedBox.shrink(),
-              ),
-            ),
+            const SliverToBoxAdapter(child: SizedBox.shrink()),
 
             // ── Stats row ──────────────────────────────────────────────
             SliverToBoxAdapter(

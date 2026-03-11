@@ -330,17 +330,33 @@ class _HopRow extends StatelessWidget {
             ),
           ),
 
-          // IP address
+          // IP address + optional hostname
           SizedBox(
             width: 130,
-            child: Text(
-              hop.displayIp,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                fontFamily: 'JetBrainsMono',
-                color: hop.isTimeout
-                    ? CyberpunkColors.textSecondary
-                    : CyberpunkColors.textPrimary,
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  hop.displayIp,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    fontFamily: 'JetBrainsMono',
+                    color: hop.isTimeout
+                        ? CyberpunkColors.textSecondary
+                        : CyberpunkColors.textPrimary,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+                if (hop.hostname != null && hop.ip != null)
+                  Text(
+                    hop.hostname!,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 9,
+                      color: CyberpunkColors.textSecondary,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+              ],
             ),
           ),
 
@@ -380,8 +396,8 @@ class _HopRow extends StatelessWidget {
 
   static Color _rttColor(double? rtt) {
     if (rtt == null) return CyberpunkColors.textSecondary;
-    if (rtt < 20) return CyberpunkColors.primary;
-    if (rtt < 80) return CyberpunkColors.warning;
+    if (rtt < 100) return CyberpunkColors.primary;
+    if (rtt < 200) return CyberpunkColors.warning;
     return CyberpunkColors.danger;
   }
 }

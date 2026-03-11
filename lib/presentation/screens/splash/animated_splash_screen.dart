@@ -35,7 +35,7 @@ class _AnimatedSplashScreenState extends State<AnimatedSplashScreen> {
     final sz = MediaQuery.of(context).size;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0A0A0F),
+      backgroundColor: Colors.black,
       body: Stack(
         children: [
           // Ghost icon centered

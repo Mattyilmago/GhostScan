@@ -75,6 +75,22 @@ class ScanLanUseCase {
   /// discovery and attempt ARP reads from the VPN execution context.
   final bool _vpnReady;
 
+  /// The WiFi gateway IP for the current scan session.
+  /// Set once at the start of [_runScan] and used in [_buildAndEmit] to
+  /// classify the gateway device as [DeviceType.router] with certainty.
+  String? _gatewayIp;
+
+  /// The local device's own WiFi IP.
+  /// Used in [_buildAndEmit] to classify this phone/tablet as [DeviceType.phone]
+  /// with certainty — no need to guess from vendor/hostname.
+  String? _localIp;
+
+  /// Vendor string derived from the WiFi BSSID (AP MAC address).
+  /// The BSSID is the router's WiFi radio MAC — its OUI identifies the
+  /// manufacturer even when ARP fails to return the LAN-side MAC.
+  /// Applied to the gateway device entry if its own ARP-derived vendor is null.
+  String? _gatewayBssidVendor;
+
   static final _log = Logger(printer: SimplePrinter(colors: false));
 
   // Port used for the initial ARP warm-up (single port, all IPs in parallel).
@@ -119,6 +135,24 @@ class ScanLanUseCase {
     final info = NetworkInfo();
     final localIp = await info.getWifiIP();
     if (localIp == null) return;
+
+    // Cache the gateway IP for the duration of this scan so _buildAndEmit
+    // can classify the router with certainty regardless of its last octet.
+    _gatewayIp = await info.getWifiGatewayIP();
+    _localIp = localIp;
+    _log.d('[LAN] gateway: $_gatewayIp  localIp: $_localIp');
+
+    // BSSID is the MAC of the AP's WiFi radio.  Its OUI identifies the router
+    // vendor (TP-Link, ASUS, Netgear…) even when ARP doesn't return a LAN MAC.
+    // Android randomizes MACs with the locally-administered bit set (bit 1 of
+    // first byte), so we skip OUI lookup for those — it would return null.
+    final bssid = await info.getWifiBSSID();
+    if (bssid != null && bssid.isNotEmpty && !_isBssidRandomized(bssid)) {
+      _gatewayBssidVendor = await _oui.lookup(bssid);
+      _log.d('[LAN] BSSID: $bssid → vendor: $_gatewayBssidVendor');
+    } else {
+      _log.d('[LAN] BSSID: $bssid → randomized/LA, OUI skipped');
+    }
 
     // Derive host IP range from real subnet mask.
     final maskStr = await info.getWifiSubmask();
@@ -256,15 +290,22 @@ class ScanLanUseCase {
           ),
         );
       } else {
-        // No root: emit all TCP-alive IPs immediately with empty MAC.
-        // Vendor/classification will be partial (no OUI lookup possible).
+        // No root: TCP probes have just populated the kernel ARP cache for all
+        // alive IPs.  SIOCGARP ioctl is permitted for untrusted apps on Android
+        // 10+ even when /proc/net/arp is blocked by SELinux — try it first so
+        // we can emit devices with their real MAC addresses and OUI vendor.
+        final nativeMacs = await NativeArpService.queryMacs(aliveIps);
+        _log.d(
+          '[LAN] no-root native ARP: ${nativeMacs.length} entries → $nativeMacs',
+        );
         final toEmit = aliveIps
             .where((ip) => !emittedMacs.containsKey(ip))
             .toList();
         await Future.wait(
           toEmit.map(
-            (ip) =>
-                semaphore.run(() => _buildAndEmit(ip, '', sink, emittedMacs)),
+            (ip) => semaphore.run(
+              () => _buildAndEmit(ip, nativeMacs[ip] ?? '', sink, emittedMacs),
+            ),
           ),
         );
       }
@@ -453,6 +494,20 @@ class ScanLanUseCase {
   static String _intToIp(int n) =>
       '${(n >> 24) & 0xFF}.${(n >> 16) & 0xFF}.${(n >> 8) & 0xFF}.${n & 0xFF}';
 
+  /// Returns true when [bssid] is locally-administered or randomized.
+  ///
+  /// The IEEE 802 standard defines bit 1 of the first byte as the
+  /// locally-administered (LA) bit.  When set the OUI is not registered with
+  /// the IEEE, so a vendor lookup is pointless.
+  /// Android also returns `02:00:00:00:00:00` as a privacy placeholder — that
+  /// has the LA bit set and is caught by the same check.
+  static bool _isBssidRandomized(String bssid) {
+    final parts = bssid.split(':');
+    if (parts.isEmpty) return true;
+    final firstByte = int.tryParse(parts[0], radix: 16) ?? 0;
+    return (firstByte & 0x02) != 0; // locally-administered bit
+  }
+
   /// Builds a [Device] for [ip] using the provided [mac] (may be empty),
   /// persists it, and adds it to the stream.
   /// [emittedMacs] maps ip → mac for every IP already sent to the stream;
@@ -468,7 +523,13 @@ class ScanLanUseCase {
     String? mdnsInfoOverride,
   }) async {
     if (sink.isClosed) return;
-    final vendor = mac.isNotEmpty ? await _oui.lookup(mac) : null;
+    final isGateway = ip == _gatewayIp;
+    final isLocalDevice = ip == _localIp;
+    var vendor = mac.isNotEmpty ? await _oui.lookup(mac) : null;
+    // Fallback: use BSSID-derived vendor for the gateway when ARP has no MAC.
+    if (isGateway && vendor == null && _gatewayBssidVendor != null) {
+      vendor = _gatewayBssidVendor;
+    }
     final hostname = hostnameOverride ?? await _resolveHostname(ip);
     final now = DateTime.now();
 
@@ -482,6 +543,8 @@ class ScanLanUseCase {
         vendor: vendor,
         hostname: hostname,
         ip: ip,
+        isGateway: isGateway,
+        isLocalDevice: isLocalDevice,
         ssdpInfo: ssdpInfoOverride,
         netbiosInfo: netbiosInfoOverride,
         mdnsInfo: mdnsInfoOverride,
