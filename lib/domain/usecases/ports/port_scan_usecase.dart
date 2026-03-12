@@ -315,7 +315,7 @@ class _Semaphore {
 // ── Use case ──────────────────────────────────────────────────────────────────
 
 class PortScanUseCase {
-  PortScanUseCase({required IPortRepository repository, this.concurrency = 25})
+  PortScanUseCase({required IPortRepository repository, this.concurrency = 50})
     : _repository = repository;
 
   final IPortRepository _repository;

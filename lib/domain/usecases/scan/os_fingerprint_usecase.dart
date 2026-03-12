@@ -101,6 +101,17 @@ class OsFingerprintUseCase {
       // Routers and IoT often expose web admin on 80/8080
       _vote(scores, 'Router / IoT', 10);
     }
+    // Chromecast / Google Cast
+    final castPorts = {8008, 8009, 8443}.intersection(openPorts);
+    if (castPorts.length >= 2) {
+      _vote(scores, 'Chromecast / Google Cast', 70);
+      evidence.add('Ports: Cast protocol (${castPorts.join(",")})');
+    } else if (openPorts.contains(8008) || openPorts.contains(8009)) {
+      _vote(scores, 'Chromecast / Google Cast', 40);
+      evidence.add(
+        'Port ${openPorts.contains(8008) ? 8008 : 8009} (Cast HTTP)',
+      );
+    }
     if (openPorts.contains(22) &&
         !openPorts.contains(445) &&
         !openPorts.contains(548)) {
@@ -172,9 +183,19 @@ class OsFingerprintUseCase {
       _vote(scores, 'Network Device', 40);
       evidence.add('Vendor: $vendor');
     }
+    if (v.contains('google')) {
+      _vote(scores, 'Chromecast / Google Cast', 35);
+      evidence.add('Vendor: Google');
+    }
 
     // ── 5. Hostname hints ────────────────────────────────────────────────────
     final h = hostname?.toLowerCase() ?? '';
+    if (h.contains('chromecast') ||
+        h.contains('googlecast') ||
+        h.contains('google-cast')) {
+      _vote(scores, 'Chromecast / Google Cast', 60);
+      evidence.add('Hostname: Chromecast');
+    }
     if (h.contains('android') ||
         h.contains('-phone') ||
         h.contains('-mobile')) {

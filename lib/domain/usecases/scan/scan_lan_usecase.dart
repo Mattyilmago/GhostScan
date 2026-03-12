@@ -197,6 +197,17 @@ class ScanLanUseCase {
       _log.w('[LAN] UDP warm-up failed: $e — skipped');
     }
 
+    // ── Phase 1b: ARP settle (no-root only) ──────────────────────────────
+    // Without root, Phase 4 TCP probes start immediately after warm-up.
+    // On a cold ARP cache the kernel still needs to resolve each MAC before
+    // it can send the TCP SYN — 350 ms timeout expires before the ARP reply
+    // arrives.  1 500 ms covers wired (< 5 ms), WiFi awake (< 100 ms),
+    // WiFi power-save DTIM=3 (~300 ms), and DTIM=10 (~1 000 ms) devices.
+    // On a warm cache this delay is harmless — the cache hit is instant.
+    if (_suPath == null) {
+      await Future.delayed(const Duration(milliseconds: 1500));
+    }
+
     // ── Phase 2+3: ARP poll (root only) ───────────────────────────────────
     // Android 10+ SELinux blocks /proc/net/arp reads and SIOCGARP ioctl for
     // untrusted_app — every attempt returns {} and emits AVC denied audit logs.
@@ -417,10 +428,106 @@ class ScanLanUseCase {
         }
       }
     } else {
-      // No root: give VPN a short window to collect SSDP/NetBIOS/mDNS data,
-      // then move straight to enrichment.  No re-probe needed.
+      // No root — second pass for devices that missed the first TCP probe.
+      //
+      // Some devices (IoT, phones in deep power-save, smart TVs) need up to
+      // 1 500 ms to wake their WiFi radio and reply to an ARP request.
+      // Phase 1b settle (700 ms) is enough for most, but not all.
+      // This pass re-warms only the remaining IPs, waits another 900 ms, then:
+      //   1. Reads ip neigh show → emits ARP-responsive devices immediately
+      //      (even if they have all TCP ports firewalled — IoT devices).
+      //   2. TCP-probes only cold IPs not already confirmed via ARP.
+      final coldIps = remaining
+          .where((ip) => !emittedMacs.containsKey(ip))
+          .toList();
+      if (coldIps.isNotEmpty) {
+        _log.d('[LAN] Phase5 no-root: re-warming ${coldIps.length} cold IPs');
+        try {
+          final udpSock2 = await RawDatagramSocket.bind(
+            InternetAddress.anyIPv4,
+            0,
+          );
+          final dummy2 = Uint8List(1);
+          for (final ip in coldIps) {
+            try {
+              udpSock2.send(dummy2, InternetAddress(ip), 65533);
+            } catch (_) {}
+          }
+          udpSock2.close();
+        } catch (_) {}
+        // 2 000 ms covers DTIM=10 devices (1 000 ms sleep cycle) with a full
+        // extra cycle of margin.  On a warm cache Phase 4 already emitted
+        // everything so coldIps is empty and we never reach this line.
+        await Future.delayed(const Duration(milliseconds: 2000));
+        if (sink.isClosed) return;
+
+        // Step 1: Read ip neigh show — devices that replied to our ARP request
+        // within the settle window are already in the kernel neighbour table.
+        // Emit them now with their MAC (no TCP needed for ARP-confirmed devices).
+        final arpNow = await _readArpTable();
+        final arpAliveIps = coldIps
+            .where(
+              (ip) => arpNow.containsKey(ip) && !emittedMacs.containsKey(ip),
+            )
+            .toSet();
+        if (arpAliveIps.isNotEmpty) {
+          _log.d(
+            '[LAN] Phase5 no-root ARP: ${arpAliveIps.length} ARP-alive → $arpAliveIps',
+          );
+          await Future.wait(
+            arpAliveIps.map(
+              (ip) => semaphore.run(
+                () => _buildAndEmit(ip, arpNow[ip]!, sink, emittedMacs),
+              ),
+            ),
+          );
+        }
+
+        // Step 2: TCP-probe only IPs not confirmed via ARP.
+        // These may be behind proxy-ARP routers that suppress ARP replies
+        // but still forward TCP, or devices that block ARP on some interfaces.
+        final stillCold = coldIps
+            .where((ip) => !emittedMacs.containsKey(ip))
+            .toList();
+        final aliveIps2 = <String>{};
+        if (stillCold.isNotEmpty) {
+          await Future.wait(
+            stillCold.map(
+              (ip) => semaphore.run(() async {
+                if (await _isAlive(ip)) aliveIps2.add(ip);
+              }),
+            ),
+          );
+        }
+        _log.d(
+          '[LAN] Phase5 no-root: ${arpAliveIps.length + aliveIps2.length} '
+          'additional IPs → ${arpAliveIps.union(aliveIps2)}',
+        );
+        if (aliveIps2.isNotEmpty) {
+          final nativeMacs2 = await NativeArpService.queryMacs(aliveIps2);
+          final toEmit2 = aliveIps2
+              .where((ip) => !emittedMacs.containsKey(ip))
+              .toList();
+          await Future.wait(
+            toEmit2.map(
+              (ip) => semaphore.run(
+                () =>
+                    _buildAndEmit(ip, nativeMacs2[ip] ?? '', sink, emittedMacs),
+              ),
+            ),
+          );
+        }
+      }
+
       if (_vpnReady) {
-        await Future.delayed(const Duration(seconds: 3));
+        // VPN discovery runs concurrently — give it the remaining window.
+        // If the second pass took < 3 s the remainder is respected; if it
+        // took longer the VPN data is collected anyway (stream is live).
+        final elapsed = coldIps.isNotEmpty ? 900 : 0;
+        final remaining3s = 3000 - elapsed;
+        if (remaining3s > 0) {
+          await Future.delayed(Duration(milliseconds: remaining3s));
+        }
         if (sink.isClosed) return;
       }
     }
@@ -569,7 +676,7 @@ class ScanLanUseCase {
   }
 
   /// Returns `true` if [ip] has at least one open/refused TCP port.
-  /// All ports are probed **in parallel** with a 350 ms timeout.
+  ///   All ports are probed **in parallel** with a 350 ms timeout.
   /// 350 ms is enough for sleeping Android phones whose WiFi radio needs
   /// ~250 ms to wake and return a TCP RST; 200 ms was too short for them.
   /// 11 ports × 20 concurrent IPs = 220 FDs — safely within Android limits.
@@ -605,38 +712,15 @@ class ScanLanUseCase {
   /// runs `ip neigh show` and `cat /proc/net/arp` via `su`, reading from the
   /// system network namespace — the only way to get real MACs on Android 10+.
   ///
-  /// Without root, falls back to the unprivileged sources:
-  /// 1. `/proc/net/arp` — works on Android ≤ 9 and some Android 10+ devices.
-  /// 2. `ip neigh show` — covers entries in STALE/DELAY/PROBE states.
-  ///
-  /// Results from both unprivileged sources are merged; `ip neigh` wins.
+  /// Without root: uses only `ip neigh show` (unprivileged).
+  /// /proc/net/arp is blocked by SELinux on Android 10+ (proc_net type,
+  /// untrusted_app has no read permission) — attempting it only generates
+  /// AVC denied audit entries and returns nothing useful.
   Future<Map<String, String>> _readArpTable() async {
     if (_suPath != null) {
       return RootService.readArpTableAsRoot(_suPath);
     }
-    final proc = await _readProcNetArp();
-    final neigh = await _readIpNeigh();
-    // Merge: proc is the base, neigh overrides (more authoritative on Android 10+).
-    return {...proc, ...neigh};
-  }
-
-  /// Parses `/proc/net/arp`.
-  static Future<Map<String, String>> _readProcNetArp() async {
-    try {
-      final content = await File('/proc/net/arp').readAsString();
-      final result = <String, String>{};
-      final lines = content.trim().split('\n');
-      for (var i = 1; i < lines.length; i++) {
-        final cols = lines[i].trim().split(RegExp(r'\s+'));
-        if (cols.length < 4) continue;
-        final ip = cols[0];
-        final mac = cols[3];
-        if (_isValidMac(mac)) result[ip] = mac;
-      }
-      return result;
-    } catch (_) {
-      return {};
-    }
+    return _readIpNeigh();
   }
 
   /// Runs `ip neigh show` and parses the output.

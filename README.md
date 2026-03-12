@@ -80,7 +80,7 @@ The vulnerability scanner is **informational only** — no exploitation capabili
 
 - [x] Project architecture & cyberpunk theme
 - [x] LAN scanner & device discovery
-- [ ] Port scanner & OS detection
+- [x] Port scanner & OS detection
 - [ ] Packet analyzer (VpnService + tcpdump)
 - [ ] Threat detection & vulnerability scanner
 - [ ] Extended security tools (BLE, HTTP inspector, Evil Twin)

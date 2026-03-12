@@ -70,6 +70,8 @@ class PortScanNotifier extends StateNotifier<PortScanState> {
     required PortPreset preset,
     int? customFrom,
     int? customTo,
+    String? vendor,
+    String? hostname,
   }) {
     _sub?.cancel();
     final ports = _portsForPreset(preset, customFrom, customTo);
@@ -87,6 +89,8 @@ class PortScanNotifier extends StateNotifier<PortScanState> {
         // Run OS fingerprint on completed results
         final guess = const OsFingerprintUseCase().analyze(
           ports: state.results,
+          vendor: vendor,
+          hostname: hostname,
         );
         state = state.copyWith(
           isScanning: false,
@@ -169,6 +173,8 @@ class _PortScannerScreenState extends ConsumerState<PortScannerScreen> {
           preset: _preset,
           customFrom: int.tryParse(_fromCtrl.text),
           customTo: int.tryParse(_toCtrl.text),
+          vendor: widget.device.vendor,
+          hostname: widget.device.hostname,
         );
   }
 

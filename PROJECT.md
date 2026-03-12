@@ -246,6 +246,43 @@ lib/
 │
 └── main.dart
 ```
+```
+
+```
+android/
+├── app/
+│   ├── build.gradle.kts
+│   ├── CMakeLists.txt                   # NDK build: compiles arp_helper.cpp
+│   └── src/main/
+│       ├── AndroidManifest.xml          # Permissions, VpnService declaration
+│       ├── cpp/
+│       │   └── arp_helper.cpp           # Native C++ ARP probe helper (NDK)
+│       ├── kotlin/com/ghostscan/ghostscan/
+│       │   ├── MainActivity.kt          # Flutter entry point + MethodChannels setup
+│       │   └── vpn/
+│       │       └── GhostVpnService.kt   # VpnService: TUN interface + packet capture
+│       └── res/                         # Icons, splash, styles (flutter_native_splash)
+├── build.gradle.kts
+└── settings.gradle.kts
+
+assets/
+├── data/
+│   └── oui.csv                          # IEEE OUI database for MAC vendor lookup
+├── fonts/                               # JetBrains Mono, Inter (from Google Fonts)
+└── icon/
+    ├── GhostScan_Icon.png               # App icon raster (used by flutter_launcher_icons)
+    ├── GhostScan_icon.svg               # Source SVG icon (master)
+    └── ghost_icon.svg                   # Alternative ghost SVG variant
+
+.vscode/
+├── launch.json                          # Flutter debug configs (device + emulator)
+├── tasks.json                           # Flutter build/clean/pub-get tasks
+├── settings.json                        # VSCode workspace settings
+├── connect_phone_wifi.ps1               # Script: ADB connect over WiFi (adb tcpip + connect)
+├── launch_emulator.ps1                  # Script: start Pixel7_API34 emulator
+└── .phone_ip                            # Cached phone IP for WiFi ADB (gitignored)
+```
+
 ### State Management: **Riverpod** (flutter_riverpod)
 - `StateNotifierProvider` for scan state machines
 - `StreamProvider` for live packet/ARP feeds
@@ -582,7 +619,7 @@ Create `lib/domain/usecases/ports/port_scan_usecase.dart`.
 - Emit results as a `Stream<PortResult>`
 - **Why concurrency limit:** Opening 1000 sockets simultaneously can crash the app or the target device. A semaphore-based concurrency limit (e.g., max 50 at a time) keeps scanning fast but controlled.
 
-#### 3.2 Banner Grabbing
+#### 3.2 Banner Grabbing  
 After a port is confirmed open, send a small probe (e.g., `HEAD / HTTP/1.0\r\n\r\n`) and read the first 256 bytes of the response. This often reveals the service name and version (e.g., `SSH-2.0-OpenSSH_8.9`).
 - **Why banners matter:** Knowing a port is open is less useful than knowing *what* is running on it. A banner can reveal an outdated, vulnerable software version immediately.
 
@@ -874,6 +911,25 @@ Create a 4-screen onboarding that runs only on first launch:
 - The vulnerability scanner must display a disclaimer on first use
 - Packet capture must display a privacy notice (captured data stays on device)
 - The pcap export file should be clearly labeled with a warning comment
+
+---
+
+---
+
+## 12. Root-Level Files Reference
+
+| File | Purpose |
+|---|---|
+| `pubspec.yaml` | Flutter package manifest and asset declarations |
+| `pubspec.lock` | Auto-generated lock file (do not edit manually) |
+| `analysis_options.yaml` | Dart linter rules |
+| `devtools_options.yaml` | Flutter DevTools configuration |
+| `ghostscan.iml` | IntelliJ/Android Studio module file (auto-generated) |
+| `comands` | Personal notes / quick reference commands (not committed) |
+| `flutter_01.png` | App screenshot / UI reference image |
+| `.metadata` | Flutter SDK version tracking (auto-generated, do not edit) |
+| `.gitignore` | Git ignore rules |
+| `.flutter-plugins-dependencies` | Auto-generated plugin dependency graph |
 
 ---
 

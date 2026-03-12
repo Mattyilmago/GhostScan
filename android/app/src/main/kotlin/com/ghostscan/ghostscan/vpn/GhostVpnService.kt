@@ -176,20 +176,9 @@ class GhostVpnService : VpnService() {
     private fun readArpFromServiceContext(targetIps: List<String>): Map<String, String> {
         val result = mutableMapOf<String, String>()
 
-        // Method A: /proc/net/arp file
-        try {
-            java.io.File("/proc/net/arp").readLines().drop(1).forEach { line ->
-                val cols = line.trim().split(Regex("\\s+"))
-                if (cols.size >= 4) {
-                    val ip  = cols[0]
-                    val mac = cols[3]
-                    if (isValidMac(mac) && (targetIps.isEmpty() || ip in targetIps))
-                        result[ip] = mac
-                }
-            }
-        } catch (_: Exception) {}
-
-        // Method B: `ip neigh show`
+        // `ip neigh show` — only reliable method on Android 10+ no-root.
+        // /proc/net/arp is blocked by SELinux (proc_net type, untrusted_app
+        // has no read permission) and only generates AVC denied audit entries.
         try {
             val proc = Runtime.getRuntime().exec(arrayOf("/system/bin/ip", "neigh", "show"))
             proc.inputStream.bufferedReader().readLines().forEach { line ->
