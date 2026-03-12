@@ -93,6 +93,12 @@ class ScanLanUseCase {
 
   static final _log = Logger(printer: SimplePrinter(colors: false));
 
+  // Cache result of the first /proc/net/arp access attempt.
+  // null = not tried yet; true = accessible; false = denied by SELinux.
+  // The kernel policy doesn't change at runtime, so once denied we stop
+  // trying to avoid generating repeated AVC denied audit log entries.
+  static bool? _procNetArpAccessible;
+
   // Port used for the initial ARP warm-up (single port, all IPs in parallel).
   static const _warmPort = 80;
 
@@ -142,6 +148,18 @@ class ScanLanUseCase {
     _localIp = localIp;
     _log.d('[LAN] gateway: $_gatewayIp  localIp: $_localIp');
 
+    // Detect corporate / university networks.  These use public (non-RFC1918)
+    // IP addressing and enforce per-client VLAN isolation, so virtually no
+    // other device will respond to TCP or ARP probes.  We still continue
+    // (the local device is always found) but log a prominent warning.
+    if (!_isPrivateIp(localIp)) {
+      _log.w(
+        '[LAN] non-private IP detected ($localIp) — likely a corporate or '
+        'university WiFi with client isolation; most devices will be '
+        'unreachable.',
+      );
+    }
+
     // BSSID is the MAC of the AP's WiFi radio.  Its OUI identifies the router
     // vendor (TP-Link, ASUS, Netgear…) even when ARP doesn't return a LAN MAC.
     // Android randomizes MACs with the locally-administered bit set (bit 1 of
@@ -174,6 +192,14 @@ class ScanLanUseCase {
       ipSet = {for (var i = 1; i <= 254; i++) '$base.$i'};
     } else {
       ipSet = {for (var i = 1; i <= hostCount; i++) _intToIp(networkInt + i)};
+    }
+
+    // On routed campus/enterprise networks the DHCP gateway may be on a
+    // different /24 (backbone subnet) and therefore fall outside ipSet.
+    // Add it explicitly so it gets scanned and shown with isGateway=true.
+    if (_gatewayIp != null && !ipSet.contains(_gatewayIp)) {
+      _log.d('[LAN] gateway $_gatewayIp is outside ipSet — adding explicitly');
+      ipSet.add(_gatewayIp!);
     }
 
     final semaphore = _Semaphore(_concurrency);
@@ -266,10 +292,17 @@ class ScanLanUseCase {
         .toList();
     _log.d('[LAN] Phase4: probing ${remaining.length} remaining IPs via TCP');
     final aliveIps = <String>{};
+    // portsMap: ip → truly-open ports (successful connect, not just ECONNREFUSED).
+    // Used by the no-root path to classify devices that have no MAC address.
+    final portsMap = <String, List<int>>{};
     await Future.wait(
       remaining.map(
         (ip) => semaphore.run(() async {
-          if (await _isAlive(ip)) aliveIps.add(ip);
+          final ports = await _scanPorts(ip);
+          if (ports != null) {
+            aliveIps.add(ip);
+            portsMap[ip] = ports;
+          }
         }),
       ),
     );
@@ -315,7 +348,13 @@ class ScanLanUseCase {
         await Future.wait(
           toEmit.map(
             (ip) => semaphore.run(
-              () => _buildAndEmit(ip, nativeMacs[ip] ?? '', sink, emittedMacs),
+              () => _buildAndEmit(
+                ip,
+                nativeMacs[ip] ?? '',
+                sink,
+                emittedMacs,
+                openPorts: portsMap[ip] ?? [],
+              ),
             ),
           ),
         );
@@ -329,9 +368,16 @@ class ScanLanUseCase {
     // model/OS.  Routers, Windows PCs, smart TVs and any UPnP-capable device
     // will reply.  Results are applied as hostname overrides on already-emitted
     // devices that had no hostname from reverse DNS.
-    final ssdpData = <String, String>{}; // IP → SSDP SERVER string
+    //
+    // HTTP banner grabbing runs concurrently for SSDP-silent devices: we
+    // connect to port 80 on each alive IP and read the Server response header.
+    // This catches NAS boxes, IoT devices, and smart TVs that don't speak SSDP
+    // but do serve HTTP.  Results fill ssdpData for any IP SSDP misses.
+    final ssdpData =
+        <String, String>{}; // IP → SSDP SERVER string (or HTTP Server)
     final netbiosData = <String, String>{}; // IP → "PCNAME (WORKGROUP)"
     final mdnsData = <String, String>{}; // IP → "DeviceName [service]"
+
     if (_vpnReady) {
       final parts = localIp.split('.');
       final subnet = '${parts[0]}.${parts[1]}.${parts[2]}.0';
@@ -346,6 +392,11 @@ class ScanLanUseCase {
       }, onError: (_) {});
       _log.d('[LAN] VPN SSDP+NetBIOS+mDNS started.');
     }
+
+    // HTTP banners run concurrently with the VPN settle wait in the no-root
+    // path (started just before the settle wait below).  Root path has real
+    // MACs so OUI lookup deterministically gives vendor — banners optional.
+    var httpBannerFuture = Future.value(<String, String>{});
 
     // ── Phase 5: Silent pass — root only ─────────────────────────────────
     // Without root, Phase 4 already probed every IP with _isAlive. A second
@@ -437,10 +488,19 @@ class ScanLanUseCase {
       //   1. Reads ip neigh show → emits ARP-responsive devices immediately
       //      (even if they have all TCP ports firewalled — IoT devices).
       //   2. TCP-probes only cold IPs not already confirmed via ARP.
+      //
+      // On corporate/university networks (non-RFC-1918 IPs) per-client VLAN
+      // isolation makes every cold IP unreachable — the re-probe would just
+      // waste 6+ seconds timing out 253 connections.  Skip it entirely and
+      // restore the fast-scan behaviour the app had on those networks before
+      // the Phase 5 re-probe was introduced in v0.1.4.
       final coldIps = remaining
           .where((ip) => !emittedMacs.containsKey(ip))
           .toList();
-      if (coldIps.isNotEmpty) {
+      // ranPhase5: true only when there are cold IPs AND we are on a private
+      // (RFC-1918 / link-local) network where the re-probe is worthwhile.
+      final ranPhase5 = coldIps.isNotEmpty && _isPrivateIp(localIp);
+      if (ranPhase5) {
         _log.d('[LAN] Phase5 no-root: re-warming ${coldIps.length} cold IPs');
         try {
           final udpSock2 = await RawDatagramSocket.bind(
@@ -490,11 +550,16 @@ class ScanLanUseCase {
             .where((ip) => !emittedMacs.containsKey(ip))
             .toList();
         final aliveIps2 = <String>{};
+        final portsMap2 = <String, List<int>>{};
         if (stillCold.isNotEmpty) {
           await Future.wait(
             stillCold.map(
               (ip) => semaphore.run(() async {
-                if (await _isAlive(ip)) aliveIps2.add(ip);
+                final ports = await _scanPorts(ip);
+                if (ports != null) {
+                  aliveIps2.add(ip);
+                  portsMap2[ip] = ports;
+                }
               }),
             ),
           );
@@ -511,19 +576,35 @@ class ScanLanUseCase {
           await Future.wait(
             toEmit2.map(
               (ip) => semaphore.run(
-                () =>
-                    _buildAndEmit(ip, nativeMacs2[ip] ?? '', sink, emittedMacs),
+                () => _buildAndEmit(
+                  ip,
+                  nativeMacs2[ip] ?? '',
+                  sink,
+                  emittedMacs,
+                  openPorts: portsMap2[ip] ?? [],
+                ),
               ),
             ),
           );
         }
+      } else if (coldIps.isNotEmpty) {
+        // Non-private network: skip re-probe, just log and move on.
+        _log.d(
+          '[LAN] Phase5 no-root: skipping re-probe of ${coldIps.length} '
+          'cold IPs (non-private network — VLAN isolation expected).',
+        );
       }
+
+      // Start HTTP banners for ALL discovered IPs (Phase 4 + Phase 5).
+      // Runs concurrently with the VPN settle wait below — zero extra latency
+      // when _vpnReady is true.  Adds ≤ 1 s when VPN is not active.
+      httpBannerFuture = _grabHttpBanners(emittedMacs.keys);
 
       if (_vpnReady) {
         // VPN discovery runs concurrently — give it the remaining window.
         // If the second pass took < 3 s the remainder is respected; if it
         // took longer the VPN data is collected anyway (stream is live).
-        final elapsed = coldIps.isNotEmpty ? 900 : 0;
+        final elapsed = ranPhase5 ? 900 : 0;
         final remaining3s = 3000 - elapsed;
         if (remaining3s > 0) {
           await Future.delayed(Duration(milliseconds: remaining3s));
@@ -534,6 +615,18 @@ class ScanLanUseCase {
 
     // ── Phase VPN post-settle: apply SSDP + NetBIOS + mDNS enrichment ──────
     // Merge all VPN discovery data into a single enrichment pass per IP.
+
+    // Apply HTTP Server headers for any IP that SSDP/NetBIOS/mDNS missed.
+    // For no-root the future was started before the VPN settle wait and
+    // completes within that window.  For root it resolves instantly ({}).
+    final httpBanners = await httpBannerFuture;
+    for (final entry in httpBanners.entries) {
+      ssdpData.putIfAbsent(entry.key, () => entry.value);
+    }
+    if (httpBanners.isNotEmpty) {
+      _log.d('[LAN] HTTP banners: ${httpBanners.length} → $httpBanners');
+    }
+
     final allVpnIps = {...ssdpData.keys, ...netbiosData.keys, ...mdnsData.keys};
     if (allVpnIps.isNotEmpty) {
       _log.d(
@@ -608,6 +701,23 @@ class ScanLanUseCase {
   /// the IEEE, so a vendor lookup is pointless.
   /// Android also returns `02:00:00:00:00:00` as a privacy placeholder — that
   /// has the LA bit set and is caught by the same check.
+  /// Returns true when [ip] is in an RFC-1918 or link-local private range.
+  ///
+  /// Private ranges: 10/8, 172.16/12, 192.168/16, 169.254/16 (link-local).
+  /// Public IPs indicate a corporate / university WiFi that enforces
+  /// per-client VLAN isolation — scanning will find few or no other devices.
+  static bool _isPrivateIp(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return false;
+    final a = int.tryParse(parts[0]) ?? 0;
+    final b = int.tryParse(parts[1]) ?? 0;
+    if (a == 10) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 169 && b == 254) return true;
+    return false;
+  }
+
   static bool _isBssidRandomized(String bssid) {
     final parts = bssid.split(':');
     if (parts.isEmpty) return true;
@@ -624,6 +734,7 @@ class ScanLanUseCase {
     String mac,
     StreamController<Device> sink,
     Map<String, String> emittedMacs, {
+    List<int> openPorts = const [],
     String? hostnameOverride,
     String? ssdpInfoOverride,
     String? netbiosInfoOverride,
@@ -652,6 +763,7 @@ class ScanLanUseCase {
         ip: ip,
         isGateway: isGateway,
         isLocalDevice: isLocalDevice,
+        openPorts: openPorts,
         ssdpInfo: ssdpInfoOverride,
         netbiosInfo: netbiosInfoOverride,
         mdnsInfo: mdnsInfoOverride,
@@ -675,17 +787,49 @@ class ScanLanUseCase {
     sink.add(saved);
   }
 
-  /// Returns `true` if [ip] has at least one open/refused TCP port.
-  ///   All ports are probed **in parallel** with a 350 ms timeout.
-  /// 350 ms is enough for sleeping Android phones whose WiFi radio needs
-  /// ~250 ms to wake and return a TCP RST; 200 ms was too short for them.
-  /// 11 ports × 20 concurrent IPs = 220 FDs — safely within Android limits.
-  Future<bool> _isAlive(String ip) async {
+  /// Probes all [_probePorts] on [ip] in parallel.
+  ///
+  /// Returns the list of ports that accepted a **full** TCP connection
+  /// (i.e. truly open services), or `null` when the host is completely
+  /// unreachable (no port returned any kind of response).
+  ///
+  /// A port that replies with ECONNREFUSED counts as alive evidence (the host
+  /// is up) but is NOT included in the returned list — only successfully
+  /// connected ports appear there, because those give meaningful classifier
+  /// signal (port 22 = SSH, port 445 = SMB, port 8080 = admin panel, etc.).
+  Future<List<int>?> _scanPorts(String ip) async {
+    var anyAlive = false;
+    final open = <int>[];
     final results = await Future.wait(
-      _probePorts.map((port) => _tryPort(ip, port, timeout: 350)),
+      _probePorts.map((port) async {
+        try {
+          final socket = await Socket.connect(
+            ip,
+            port,
+            timeout: const Duration(milliseconds: 350),
+          );
+          socket.destroy(); // synchronous: releases OS fd immediately
+          return (alive: true, port: port, connected: true);
+        } on SocketException catch (e) {
+          final refused =
+              e.osError?.errorCode == 111 ||
+              e.message.toLowerCase().contains('connection refused');
+          return (alive: refused, port: port, connected: false);
+        } catch (_) {
+          return (alive: false, port: port, connected: false);
+        }
+      }),
     );
-    return results.any((r) => r);
+    for (final r in results) {
+      if (r.alive) anyAlive = true;
+      if (r.connected) open.add(r.port);
+    }
+    return anyAlive ? open : null;
   }
+
+  /// Returns `true` if [ip] has at least one open/refused TCP port.
+  /// Delegates to [_scanPorts] — kept for the rooted code paths.
+  Future<bool> _isAlive(String ip) async => await _scanPorts(ip) != null;
 
   /// Attempts a TCP connect to [ip]:[port].
   /// Returns `true` on success OR on ECONNREFUSED (host is alive, port closed).
@@ -696,7 +840,7 @@ class ScanLanUseCase {
         port,
         timeout: Duration(milliseconds: timeout),
       );
-      await socket.close();
+      socket.destroy(); // synchronous: releases OS fd immediately
       return true;
     } on SocketException catch (e) {
       return e.osError?.errorCode == 111 ||
@@ -724,37 +868,141 @@ class ScanLanUseCase {
   }
 
   /// Runs `ip neigh show` and parses the output.
+  /// Also attempts a direct read of /proc/net/arp as a plain file — on OEM
+  /// builds (Oppo ColorOS, Xiaomi MIUI, Samsung OneUI) that relax the
+  /// proc_net SELinux type restriction this gives real MACs for all cached
+  /// hosts without needing root or SIOCGARP ioctl permission.
   /// Output format per line: "`<ip>` dev `<iface>` lladdr `<mac>` `<STATE>`"
   static Future<Map<String, String>> _readIpNeigh() async {
+    final map = <String, String>{};
+
+    // /proc/net/arp direct file read — no subprocess, no ioctl.
+    // Blocked on strict AOSP/Pixel by SELinux (proc_net type) but often
+    // accessible on OEM kernels with looser policies.
+    // _procNetArpAccessible caches the result of the first attempt so that
+    // denied builds never generate repeated AVC audit log entries.
+    if (_procNetArpAccessible != false) {
+      try {
+        final lines = await File('/proc/net/arp').readAsLines();
+        _procNetArpAccessible = true;
+        for (var i = 1; i < lines.length; i++) {
+          final cols = lines[i].trim().split(RegExp(r'\s+'));
+          if (cols.length < 4) continue;
+          final ip = cols[0];
+          final mac = cols[3];
+          if (_isValidMac(mac)) map[ip] = mac;
+        }
+      } catch (_) {
+        _procNetArpAccessible = false; // denied — skip on every future scan
+      }
+    }
+
+    // ip neigh show — app-namespace read, usually empty on Android 10+ due
+    // to network namespace isolation, but harmless and may work on some builds.
     try {
       final result = await Process.run('/system/bin/ip', [
         'neigh',
         'show',
       ]).timeout(const Duration(seconds: 3));
-      if (result.exitCode != 0) return {};
-      final out = result.stdout as String;
-      final map = <String, String>{};
-      for (final line in out.trim().split('\n')) {
-        // Skip FAILED / INCOMPLETE entries — they have no valid MAC.
-        if (line.contains('FAILED') || line.contains('INCOMPLETE')) continue;
-        final cols = line.trim().split(RegExp(r'\s+'));
-        // Find "lladdr" keyword; MAC is the token immediately after it.
-        final lladdrIdx = cols.indexOf('lladdr');
-        if (lladdrIdx == -1 || lladdrIdx + 1 >= cols.length) continue;
-        final ip = cols[0];
-        final mac = cols[lladdrIdx + 1];
-        if (_isValidMac(mac)) map[ip] = mac;
+      if (result.exitCode == 0) {
+        final out = result.stdout as String;
+        for (final line in out.trim().split('\n')) {
+          // Skip FAILED / INCOMPLETE entries — they have no valid MAC.
+          if (line.contains('FAILED') || line.contains('INCOMPLETE')) continue;
+          final cols = line.trim().split(RegExp(r'\s+'));
+          // Find "lladdr" keyword; MAC is the token immediately after it.
+          final lladdrIdx = cols.indexOf('lladdr');
+          if (lladdrIdx == -1 || lladdrIdx + 1 >= cols.length) continue;
+          final ip = cols[0];
+          final mac = cols[lladdrIdx + 1];
+          if (_isValidMac(mac)) map[ip] = mac;
+        }
       }
-      return map;
-    } catch (_) {
-      return {};
-    }
+    } catch (_) {}
+
+    return map;
   }
 
   static bool _isValidMac(String mac) =>
       mac.contains(':') &&
       mac != '00:00:00:00:00:00' &&
       mac != 'ff:ff:ff:ff:ff:ff';
+
+  /// Probes HTTP admin ports (80, 8080, 8443) on each IP concurrently and
+  /// returns the HTTP Server response header for any device that responds.
+  /// Results fill ssdpData so the classifier can identify routers, NAS boxes,
+  /// IoT devices, and smart TVs that do not speak SSDP or mDNS.
+  static Future<Map<String, String>> _grabHttpBanners(
+    Iterable<String> ips,
+  ) async {
+    final results = <String, String>{};
+    final sem = _Semaphore(20);
+    await Future.wait(
+      ips.map(
+        (ip) => sem.run(() async {
+          // Try admin ports in priority order — first non-null Server header wins.
+          for (final port in const [80, 8080, 8443]) {
+            final banner = await _httpServerHeader(ip, port: port);
+            if (banner != null) {
+              results[ip] = banner;
+              return;
+            }
+          }
+        }),
+      ),
+    );
+    return results;
+  }
+
+  /// Connects to [port] on [ip], sends a minimal HTTP/1.0 GET, and
+  /// returns the value of the Server response header.
+  /// Returns null if the port is closed, the server sends no banner, or the
+  /// response arrives after the read timeout.
+  static Future<String?> _httpServerHeader(String ip, {int port = 80}) async {
+    Socket? socket;
+    try {
+      socket = await Socket.connect(
+        ip,
+        port,
+        timeout: const Duration(milliseconds: 400),
+      );
+      socket.write('GET / HTTP/1.0\r\nHost: $ip\r\n\r\n');
+      await socket.flush();
+      final completer = Completer<String?>();
+      final sub = socket
+          .timeout(const Duration(milliseconds: 600))
+          .listen(
+            (bytes) {
+              final text = String.fromCharCodes(bytes);
+              final match = RegExp(
+                r'^server:\s*(.+)$',
+                multiLine: true,
+                caseSensitive: false,
+              ).firstMatch(text);
+              if (!completer.isCompleted) {
+                completer.complete(match?.group(1)?.trim());
+              }
+            },
+            onDone: () {
+              if (!completer.isCompleted) completer.complete(null);
+            },
+            onError: (_) {
+              if (!completer.isCompleted) completer.complete(null);
+            },
+            cancelOnError: true,
+          );
+      final result = await completer.future;
+      await sub.cancel();
+      return result;
+    } catch (_) {
+      return null;
+    } finally {
+      // destroy() is synchronous and safe to call even if already closed.
+      // Ensures the OS file descriptor is released in all code paths,
+      // including write/flush exceptions and stream timeouts.
+      socket?.destroy();
+    }
+  }
 
   /// Attempts a reverse DNS lookup.
   /// Returns only the first label of the FQDN (e.g. "realme-12-5G" from

@@ -71,7 +71,8 @@ class GhostVpnService : VpnService() {
             "_androidtvremote2._tcp.local", // Android TV remote
             "_workstation._tcp.local",      // Avahi workstation (Linux / macOS)
             "_sftp-ssh._tcp.local",         // SFTP / SSH servers
-            "_device-info._udp.local",      // Apple device-info
+            "_device-info._tcp.local",      // Generic device-info (TCP)
+            "_device-info._udp.local",      // Apple device-info (UDP)
             "_services._dns-sd._udp.local", // DNS-SD service enumeration
         )
 

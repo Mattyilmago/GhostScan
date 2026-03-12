@@ -392,7 +392,7 @@ class PortScanUseCase {
     try {
       socket = await Socket.connect(ip, port, timeout: timeout);
       // Port is open — try banner grabbing
-      final banner = await _grabBanner(socket);
+      final banner = await _grabBanner(socket, port);
       return PortResult(
         id: 0,
         deviceId: deviceId,
@@ -428,8 +428,8 @@ class PortScanUseCase {
   }
 
   /// Reads the first 256 bytes from an already-connected socket.
-  /// Sends a generic probe to trigger a banner from the service.
-  Future<String?> _grabBanner(Socket socket) async {
+  /// Sends a port-appropriate probe to trigger a banner from the service.
+  Future<String?> _grabBanner(Socket socket, int targetPort) async {
     final completer = Completer<String?>();
     final buffer = <int>[];
 
@@ -453,9 +453,10 @@ class PortScanUseCase {
       cancelOnError: true,
     );
 
-    // Send a probe to prompt the service to send its banner.
+    // Send a port-appropriate probe to elicit a banner response.
     try {
-      socket.write('\r\n');
+      final probe = _probeForPort(targetPort);
+      if (probe != null) socket.write(probe);
     } catch (_) {}
 
     final banner = await completer.future.timeout(
@@ -468,6 +469,33 @@ class PortScanUseCase {
 
     socket.destroy();
     return banner;
+  }
+
+  static String? _probeForPort(int port) {
+    // HTTP servers require a valid request to respond with a banner/headers.
+    const httpPorts = {
+      80,
+      8080,
+      8000,
+      8008,
+      8081,
+      8082,
+      8083,
+      8088,
+      8090,
+      8180,
+      8888,
+    };
+    if (httpPorts.contains(port))
+      return 'HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n';
+
+    // Self-announcing services: SSH, FTP, SMTP, POP3, IMAP, Telnet, etc.
+    // They send the banner immediately upon connection — no probe needed.
+    const selfAnnouncing = {21, 22, 23, 25, 110, 143, 465, 587, 993, 995, 514};
+    if (selfAnnouncing.contains(port)) return null;
+
+    // Generic fallback for all other ports.
+    return '\r\n';
   }
 
   static String? _cleanBanner(List<int> bytes) {

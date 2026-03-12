@@ -170,7 +170,8 @@ DeviceType classifyDevice({
     if (_any(s, ['windows', 'microsoft-httpapi', 'xbox'])) {
       return DeviceType.computer;
     }
-    // Router SW: MiniUPnPd (OpenWRT/ASUS/Netgear), DD-WRT, Tomato, AsuswRT
+    // Router SW: MiniUPnPd (OpenWRT/ASUS/Netgear), DD-WRT, Tomato, AsuswRT,
+    // plus common HTTP Server header strings exposed by embedded router firmware.
     if (_any(s, [
       'miniupnpd',
       'openwrt',
@@ -181,6 +182,18 @@ DeviceType classifyDevice({
       'wanpppconnection',
       'igd:1',
       'igd:2',
+      // HTTP Server headers from embedded router / IoT firmware
+      'rompager', // legacy DSL routers (Huawei, Zyxel, D-Link)
+      'goahead', // GoAhead WebServer — most consumer routers / IoT hubs
+      'uhttpd', // OpenWRT default HTTP server
+      'mini_httpd', // mini_httpd — generic IoT
+      'mini httpd',
+      'uc-httpd', // Huawei home gateway
+      'thttpd', // tinyHTTPd — IoT / embedded
+      'mbedthis-appweb', // Appweb — Axis cameras, enterprise IoT
+      'zhttp', // Zyxel proprietary
+      'cisco-ios', // Cisco IOS HTTP server
+      'linksys', // Linksys router admin
     ])) {
       return DeviceType.router;
     }
@@ -221,7 +234,11 @@ DeviceType classifyDevice({
   ])) {
     return DeviceType.router;
   }
-  if (_any(h, ['iphone', 'ipad', 'android', 'phone', 'pixel', 'galaxy'])) {
+  if (_any(h, [
+    'iphone', 'ipad', 'android', 'phone', 'pixel', 'galaxy',
+    // OEM-registered DHCP hostnames (e.g. "CPH2251", "RMX3550", "OnePlus")
+    'oppo', 'vivo', 'realme', 'rmx', 'cph', 'oneplus', 'poco',
+  ])) {
     return DeviceType.phone;
   }
   if (_any(h, [
@@ -297,6 +314,13 @@ DeviceType classifyDevice({
   }
 
   // ── Port signature rules ──────────────────────────────────────────────────
+  // Port 8080 / 8443 is the standard admin port for consumer routers (TP-Link,
+  // D-Link, Netgear, Xiaomi) and IoT hub devices — very unlikely on a phone/PC.
+  if (openPorts.contains(8080) || openPorts.contains(8443)) {
+    return DeviceType.router;
+  }
+  // SSH: NAS, Linux server, Raspberry Pi, any sysadmin box.
+  if (openPorts.contains(22)) return DeviceType.computer;
   if (openPorts.contains(9100)) return DeviceType.printer; // JetDirect/RAW
   if (openPorts.contains(515)) return DeviceType.printer; // LPD/LPR
   if (openPorts.contains(631)) return DeviceType.printer; // IPP

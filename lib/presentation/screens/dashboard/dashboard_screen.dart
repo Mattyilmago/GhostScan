@@ -30,7 +30,7 @@ class DashboardScreen extends ConsumerWidget {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Padding(
-                      padding: const EdgeInsets.only(top: 6),
+                      padding: const EdgeInsets.only(top: 1),
                       child: SvgPicture.asset(
                         'assets/icon/ghost_icon.svg',
                         width: 44,

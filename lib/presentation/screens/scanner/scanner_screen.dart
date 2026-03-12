@@ -17,6 +17,24 @@ final _ssidProvider = FutureProvider<String?>(
   (ref) => NetworkInfo().getWifiName(),
 );
 
+// Reads the WiFi subnet mask and returns the CIDR prefix length (e.g. 24).
+final _subnetPrefixProvider = FutureProvider<int?>((ref) async {
+  final mask = await NetworkInfo().getWifiSubmask();
+  if (mask == null || mask.isEmpty) return null;
+  final maskInt = mask
+      .split('.')
+      .fold<int>(0, (acc, p) => (acc << 8) | int.parse(p));
+  var prefix = 0;
+  for (var i = 31; i >= 0; i--) {
+    if ((maskInt >> i) & 1 == 1) {
+      prefix++;
+    } else {
+      break;
+    }
+  }
+  return prefix;
+});
+
 // ─── Screen ────────────────────────────────────────────────────────────────────
 
 class ScannerScreen extends ConsumerWidget {
@@ -26,6 +44,7 @@ class ScannerScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final scan = ref.watch(scanNotifierProvider);
     final ssid = ref.watch(_ssidProvider);
+    final subnetPrefix = ref.watch(_subnetPrefixProvider);
 
     return Scaffold(
       backgroundColor: CyberpunkColors.background,
@@ -58,6 +77,7 @@ class ScannerScreen extends ConsumerWidget {
             child: _NetworkInfoBar(
               ssid: ssid.valueOrNull,
               localIp: scan.localIp,
+              subnetPrefix: subnetPrefix.valueOrNull,
               deviceCount: scan.devices.length,
             ),
           ),
@@ -189,17 +209,22 @@ class _NetworkInfoBar extends StatelessWidget {
     required this.ssid,
     required this.localIp,
     required this.deviceCount,
+    this.subnetPrefix,
   });
 
   final String? ssid;
   final String? localIp;
+  final int? subnetPrefix;
   final int deviceCount;
 
   @override
   Widget build(BuildContext context) {
+    final ipLabel = localIp != null
+        ? (subnetPrefix != null ? '$localIp/$subnetPrefix' : localIp!)
+        : '—.—.—.—';
     final label = [
       if (ssid != null && ssid!.isNotEmpty) ssid!.replaceAll('"', ''),
-      localIp ?? '—.—.—.—',
+      ipLabel,
     ].join('  ·  ');
 
     return Container(
