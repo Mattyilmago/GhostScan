@@ -1,6 +1,8 @@
 package com.ghostscan.ghostscan.vpn
 
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import io.flutter.plugin.common.EventChannel
@@ -14,9 +16,13 @@ import java.net.NetworkInterface
 import java.net.Socket
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 /**
  * Short-lived local VPN service used to:
@@ -52,10 +58,21 @@ class GhostVpnService : VpnService() {
         const val ACTION_STOP     = "com.ghostscan.vpn.STOP"
         const val EXTRA_SUBNET    = "subnet"
         const val EXTRA_ALIVE_IPS = "alive_ips"
-            const val ACTION_START_CAPTURE = "com.ghostscan.vpn.START_CAPTURE"
+        const val ACTION_START_CAPTURE = "com.ghostscan.vpn.START_CAPTURE"
+        const val EXTRA_CAPTURE_MODE = "capture_mode"
         private const val DISCOVERY_TIMEOUT_MS = 5_000L
         private const val NETBIOS_PER_IP_MS    = 1_000
         private const val TUN_MTU              = 1_500
+        private const val MAX_EVENTS_PER_DRAIN = 256
+        private const val MAX_FLOW_QUEUE = 8_000
+        private const val DIAG_EMIT_INTERVAL_MS = 800L
+        private const val TCP_RELAY_IDLE_TIMEOUT_MS = 12_000L
+        private const val MAX_TCP_RELAYS = 160
+        private const val TCP_METRICS_EMIT_INTERVAL_MS = 5_000L
+        private const val TCP_CONNECT_TIMEOUT_MS = 2_500L
+        private const val TCP_HANDSHAKE_TIMEOUT_MS = 4_000L
+        private const val TCP_HALF_CLOSE_TIMEOUT_MS = 3_000L
+        private const val UDP_FLOW_EMIT_THROTTLE_MS = 3_000L
 
         private val MDNS_SERVICES = listOf(
             "_googlecast._tcp.local",       // Chromecast / Google Home
@@ -89,17 +106,65 @@ class GhostVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private val running = AtomicBoolean(false)
     private val tunOutLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val eventQueue = ConcurrentLinkedQueue<Map<String, Any>>()
+    private val eventQueueSize = AtomicInteger(0)
+    private val drainScheduled = AtomicBoolean(false)
+    private val droppedFlowEvents = AtomicLong(0)
+    @Volatile private var lastDiagEmitMs = 0L
+    private val tcpSessions = ConcurrentHashMap<String, TcpSessionMeta>()
+    private val tcpRelays = ConcurrentHashMap<String, TcpRelaySession>()
+    private val tcpRelayExec = Executors.newCachedThreadPool()
+    private val udpFlowLastEmit = ConcurrentHashMap<String, Long>()
+
+    private data class TcpSessionMeta(
+        var state: String,
+        var lastSeenMs: Long,
+        val srcIp: String,
+        val srcPort: Int,
+        val dstIp: String,
+        val dstPort: Int,
+    )
+
+    private data class TcpRelaySession(
+        val key: String,
+        val srcIp: String,
+        val srcPort: Int,
+        val dstIp: String,
+        val dstPort: Int,
+        val socket: Socket,
+        val isIpv6: Boolean,
+        val createdAtMs: Long = System.currentTimeMillis(),
+        @Volatile var connected: Boolean = false,
+        @Volatile var connectedAtMs: Long = 0,
+        @Volatile var lastSeenMs: Long = System.currentTimeMillis(),
+        @Volatile var lastClientActivityMs: Long = System.currentTimeMillis(),
+        @Volatile var lastServerActivityMs: Long = System.currentTimeMillis(),
+        val bytesUp: AtomicLong = AtomicLong(0),
+        val bytesDown: AtomicLong = AtomicLong(0),
+        val pendingUp: AtomicLong = AtomicLong(0),
+        val pendingDown: AtomicLong = AtomicLong(0),
+        val lastMetricsEmitMs: AtomicLong = AtomicLong(System.currentTimeMillis()),
+        @Volatile var clientNextSeq: Long = 0,
+        @Volatile var serverNextSeq: Long = 0,
+        @Volatile var handshaked: Boolean = false,
+        @Volatile var sawClientFin: Boolean = false,
+        @Volatile var sawServerFin: Boolean = false,
+    )
 
     // ─────────────────────────────────────────────────────────── lifecycle ──
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP || intent == null) {
+            emit("capture_stopped", emptyMap<String, String>())
             teardown()
             return START_NOT_STICKY
         }
         when (intent.action) {
             ACTION_START_CAPTURE ->
-                Thread({ runCapture() }, "GhostCaptureWorker").apply { isDaemon = true; start() }
+                Thread({
+                    runCapture()
+                }, "GhostCaptureWorker").apply { isDaemon = true; start() }
             else -> { // ACTION_START — discovery mode (default)
                 val subnet   = intent.getStringExtra(EXTRA_SUBNET) ?: autoDetectSubnet()
                 val aliveIps = intent.getStringArrayListExtra(EXTRA_ALIVE_IPS)?.toList()
@@ -605,44 +670,32 @@ class GhostVpnService : VpnService() {
     // ──────────────────────────────────────── capture mode section ──────────
 
     /**
-     * Capture mode: sets up a TUN interface that routes only DNS server IPs
-     * through the virtual interface.  All other traffic continues to flow
-     * through the real WiFi interface uninterrupted.
+     * Capture mode: full-tunnel monitor for the phone traffic.
      *
-     * For every UDP/53 packet that enters the TUN the service:
-     *   1. Parses the DNS query (domain + QTYPE).
-     *   2. Forwards it to the real DNS server via a [protect]ed socket.
-     *   3. Parses the response (A / AAAA / CNAME answers).
-     *   4. Writes the response back into the TUN so the app that made the
-     *      query receives its answer as normal.
-     *   5. Emits a structured "dns" event to Flutter.
-     *
-     * TCP/ICMP packets arriving at the TUN (rare when only DNS IPs are routed)
-     * are logged as "flow" events for metadata visibility; they are NOT
-     * forwarded (TCP connections to DNS server IPs are not normal traffic and
-     * will simply time out, which has no practical impact on the user).
-     *
-     * NOTE: This mode intentionally captures only the *phone's own* DNS
-     * queries.  Traffic from other LAN devices is not visible — that would
-     * require root or a dedicated router-level tap.
+     * UDP packets are forwarded (including DNS) and reflected back into the TUN.
+     * TCP/ICMP/ICMPv6 are currently tracked as flow metadata only.
      */
     private fun runCapture() {
         // Detect the DNS servers configured on the active network.
         val systemDns = detectSystemDns()
-        val dnsRoutes = buildSet<String> {
-            addAll(systemDns)
-            // Always include well-known public DNS servers.
-            addAll(listOf("8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1",
-                          "9.9.9.9", "9.9.9.10", "208.67.222.222", "208.67.220.220"))
-        }
 
         val builder = Builder()
             .setSession("GhostScan Monitor")
             .setMtu(TUN_MTU)
             .addAddress("10.99.99.2", 24)
-            .addDnsServer("1.1.1.1")
-        for (dns in dnsRoutes) {
-            try { builder.addRoute(dns, 32) } catch (_: Exception) {}
+        builder.addRoute("0.0.0.0", 0)
+        try {
+            builder
+                .addAddress("fd00:1:fd00:1::1", 64)
+                .addRoute("::", 0)
+        } catch (_: Exception) {
+            // Some devices reject IPv6 TUN setup; IPv4 still works.
+        }
+        for (dns in systemDns) {
+            try { builder.addDnsServer(dns) } catch (_: Exception) {}
+        }
+        if (systemDns.isEmpty()) {
+            builder.addDnsServer("1.1.1.1")
         }
 
         tun = builder.establish() ?: run {
@@ -658,70 +711,604 @@ class GhostVpnService : VpnService() {
         val buf    = ByteArray(TUN_MTU)
 
         try {
+            var lastCleanupMs = 0L
             while (running.get()) {
                 val len = try { tunIn.read(buf) } catch (_: Exception) { break }
                 if (len < 0) break
                 if (len < 20) continue
                 val pkt = buf.copyOf(len)
                 pool.submit { handleCapturePacket(pkt, len, tunOut) }
+                val now = System.currentTimeMillis()
+                if (now - lastCleanupMs >= 1_000L) {
+                    lastCleanupMs = now
+                    cleanupTcpRelays(now)
+                }
             }
         } finally {
+            tcpSessions.clear()
+            closeAllTcpRelays()
             pool.shutdownNow()
             emit("capture_stopped", emptyMap<String, String>())
             teardown()
         }
     }
 
-    private fun handleCapturePacket(pkt: ByteArray, len: Int, tunOut: java.io.FileOutputStream) {
-        if ((pkt[0].toInt() ushr 4 and 0x0F) != 4) return  // IPv4 only for now
-        val ihl   = (pkt[0].toInt() and 0x0F) * 4
-        val proto = pkt[9].toInt() and 0xFF
-        val srcIp = formatCaptureIp(pkt, 12)
-        val dstIp = formatCaptureIp(pkt, 16)
-        when (proto) {
-            17 -> handleCaptureUdp(pkt, len, ihl, srcIp, dstIp, tunOut)
-            6  -> if (ihl + 14 <= len) {
-                val sp = ((pkt[ihl].toInt()     and 0xFF) shl 8) or (pkt[ihl + 1].toInt() and 0xFF)
-                val dp = ((pkt[ihl + 2].toInt() and 0xFF) shl 8) or (pkt[ihl + 3].toInt() and 0xFF)
-                val fl = pkt[ihl + 13].toInt() and 0xFF
-                emit("flow", mapOf(
-                    "proto" to "TCP",
-                    "srcIp" to srcIp, "srcPort" to sp.toString(),
-                    "dstIp" to dstIp, "dstPort" to dp.toString(),
-                    "flags" to buildTcpFlagsStr(fl),
-                    "len"   to len.toString(),
-                    "ts"    to System.currentTimeMillis().toString(),
-                ))
+    private fun handleCapturePacket(
+        pkt: ByteArray,
+        len: Int,
+        tunOut: java.io.FileOutputStream,
+    ) {
+        if (len <= 0) return
+        val version = (pkt[0].toInt() ushr 4) and 0x0F
+        when (version) {
+            4 -> {
+                if (len < 20) return
+                val ihl   = (pkt[0].toInt() and 0x0F) * 4
+                val proto = pkt[9].toInt() and 0xFF
+                val srcIp = formatCaptureIpv4(pkt, 12)
+                val dstIp = formatCaptureIpv4(pkt, 16)
+                when (proto) {
+                    17 -> handleCaptureUdp(pkt, len, ihl, srcIp, dstIp, tunOut)
+                    6  -> handleCaptureTcp(pkt, len, ihl, srcIp, dstIp, tunOut, false)
+                    1  -> emit("flow", mapOf(
+                        "proto" to "ICMP", "srcIp" to srcIp, "dstIp" to dstIp,
+                        "len"   to len.toString(), "ts" to System.currentTimeMillis().toString(),
+                    ))
+                }
             }
-            1  -> emit("flow", mapOf(
-                "proto" to "ICMP", "srcIp" to srcIp, "dstIp" to dstIp,
-                "len"   to len.toString(), "ts" to System.currentTimeMillis().toString(),
-            ))
+            6 -> {
+                if (len < 40) return
+                val nextHeader = pkt[6].toInt() and 0xFF
+                val srcIp = formatCaptureIpv6(pkt, 8)
+                val dstIp = formatCaptureIpv6(pkt, 24)
+                val l4Offset = 40
+                when (nextHeader) {
+                    17 -> handleCaptureUdp(pkt, len, l4Offset, srcIp, dstIp, tunOut)
+                    6  -> handleCaptureTcp(pkt, len, l4Offset, srcIp, dstIp, tunOut, true)
+                    58 -> emit("flow", mapOf(
+                        "proto" to "ICMPv6", "srcIp" to srcIp, "dstIp" to dstIp,
+                        "len"   to len.toString(), "ts" to System.currentTimeMillis().toString(),
+                    ))
+                }
+            }
         }
     }
 
+    private fun emitTcpFlow(
+        pkt: ByteArray,
+        len: Int,
+        l4Offset: Int,
+        srcIp: String,
+        dstIp: String,
+    ) {
+        if (l4Offset + 14 > len) return
+        val sp = ((pkt[l4Offset].toInt()     and 0xFF) shl 8) or (pkt[l4Offset + 1].toInt() and 0xFF)
+        val dp = ((pkt[l4Offset + 2].toInt() and 0xFF) shl 8) or (pkt[l4Offset + 3].toInt() and 0xFF)
+        val fl = pkt[l4Offset + 13].toInt() and 0xFF
+        val tcpState = updateTcpSession(srcIp, sp, dstIp, dp, fl)
+        emit("flow", mapOf(
+            "proto" to "TCP",
+            "srcIp" to srcIp, "srcPort" to sp.toString(),
+            "dstIp" to dstIp, "dstPort" to dp.toString(),
+            "flags" to buildTcpFlagsStr(fl),
+            "sessionState" to tcpState,
+            "len"   to len.toString(),
+            "ts"    to System.currentTimeMillis().toString(),
+        ))
+    }
+
+    private fun handleCaptureTcp(
+        pkt: ByteArray,
+        len: Int,
+        l4Offset: Int,
+        srcIp: String,
+        dstIp: String,
+        tunOut: java.io.FileOutputStream,
+        isIpv6: Boolean,
+    ) {
+        if (l4Offset + 20 > len) return
+
+        val srcPort = ((pkt[l4Offset].toInt() and 0xFF) shl 8) or (pkt[l4Offset + 1].toInt() and 0xFF)
+        val dstPort = ((pkt[l4Offset + 2].toInt() and 0xFF) shl 8) or (pkt[l4Offset + 3].toInt() and 0xFF)
+        val seqNum = readU32(pkt, l4Offset + 4)
+        val ackNum = readU32(pkt, l4Offset + 8)
+        val dataOffset = ((pkt[l4Offset + 12].toInt() ushr 4) and 0x0F) * 4
+        if (dataOffset < 20 || l4Offset + dataOffset > len) {
+            emitTcpFlow(pkt, len, l4Offset, srcIp, dstIp)
+            return
+        }
+
+        val flags = pkt[l4Offset + 13].toInt() and 0xFF
+        val syn = flags and 0x02 != 0
+        val ack = flags and 0x10 != 0
+        val fin = flags and 0x01 != 0
+        val rst = flags and 0x04 != 0
+
+        val payloadOffset = l4Offset + dataOffset
+        val payloadLen = len - payloadOffset
+        val tcpState = updateTcpSession(srcIp, srcPort, dstIp, dstPort, flags)
+        val key = "$srcIp:$srcPort->$dstIp:$dstPort"
+        val existingRelay = tcpRelays[key]
+        val relay = existingRelay ?: if (syn && !ack) {
+            ensureTcpRelay(key, srcIp, srcPort, dstIp, dstPort, isIpv6, tunOut)
+        } else {
+            null
+        }
+
+        if (relay == null) {
+            if (rst || fin) {
+                tcpSessions.remove(key)
+            }
+            return
+        }
+
+        relay.lastSeenMs = System.currentTimeMillis()
+        relay.lastClientActivityMs = relay.lastSeenMs
+
+        if (syn && !ack) {
+            if (relay.clientNextSeq == 0L) {
+                relay.clientNextSeq = (seqNum + 1L) and 0xFFFFFFFFL
+                val serverIsn = Random.nextInt(1, Int.MAX_VALUE).toLong() and 0xFFFFFFFFL
+                relay.serverNextSeq = (serverIsn + 1L) and 0xFFFFFFFFL
+                sendTcpPacketToTun(
+                    tunOut = tunOut,
+                    isIpv6 = relay.isIpv6,
+                    srcIp = relay.dstIp,
+                    dstIp = relay.srcIp,
+                    srcPort = relay.dstPort,
+                    dstPort = relay.srcPort,
+                    seq = serverIsn,
+                    ack = relay.clientNextSeq,
+                    flags = 0x12, // SYN + ACK
+                    payload = ByteArray(0),
+                )
+            }
+        }
+
+        if (ack && !relay.handshaked && relay.serverNextSeq != 0L && ackNum == relay.serverNextSeq) {
+            relay.handshaked = true
+        }
+
+        if (payloadLen > 0) {
+            if (relay.connected) {
+                try {
+                    relay.socket.getOutputStream().write(pkt, payloadOffset, payloadLen)
+                    relay.bytesUp.addAndGet(payloadLen.toLong())
+                    relay.pendingUp.addAndGet(payloadLen.toLong())
+                    relay.lastSeenMs = System.currentTimeMillis()
+                    relay.clientNextSeq = (seqNum + payloadLen.toLong()) and 0xFFFFFFFFL
+                    sendTcpPacketToTun(
+                        tunOut = tunOut,
+                        isIpv6 = relay.isIpv6,
+                        srcIp = relay.dstIp,
+                        dstIp = relay.srcIp,
+                        srcPort = relay.dstPort,
+                        dstPort = relay.srcPort,
+                        seq = relay.serverNextSeq,
+                        ack = relay.clientNextSeq,
+                        flags = 0x10, // ACK
+                        payload = ByteArray(0),
+                    )
+                    maybeEmitRelayMetrics(relay)
+                } catch (_: Exception) {
+                    emit("flow", mapOf(
+                        "proto" to "TCP",
+                        "srcIp" to srcIp,
+                        "srcPort" to srcPort.toString(),
+                        "dstIp" to dstIp,
+                        "dstPort" to dstPort.toString(),
+                        "direction" to "out",
+                        "sessionState" to "RELAY_ERROR",
+                        "error" to "socket_write_failed",
+                        "len" to payloadLen.toString(),
+                        "ts" to System.currentTimeMillis().toString(),
+                    ))
+                    closeTcpRelay(key)
+                }
+            }
+        }
+
+        if (fin) {
+            relay.sawClientFin = true
+            relay.clientNextSeq = (seqNum + 1L) and 0xFFFFFFFFL
+            sendTcpPacketToTun(
+                tunOut = tunOut,
+                isIpv6 = relay.isIpv6,
+                srcIp = relay.dstIp,
+                dstIp = relay.srcIp,
+                srcPort = relay.dstPort,
+                dstPort = relay.srcPort,
+                seq = relay.serverNextSeq,
+                ack = relay.clientNextSeq,
+                flags = 0x10,
+                payload = ByteArray(0),
+            )
+        }
+
+        if (rst) {
+            relay.sawClientFin = true
+            relay.sawServerFin = true
+        }
+
+        if ((relay.sawClientFin && relay.sawServerFin) || rst) {
+            closeTcpRelay(key)
+        }
+    }
+
+    private fun ensureTcpRelay(
+        key: String,
+        srcIp: String,
+        srcPort: Int,
+        dstIp: String,
+        dstPort: Int,
+        isIpv6: Boolean,
+        tunOut: java.io.FileOutputStream,
+    ): TcpRelaySession? {
+        tcpRelays[key]?.let { return it }
+        cleanupTcpRelays()
+        if (tcpRelays.size >= MAX_TCP_RELAYS) {
+            emit("flow", mapOf(
+                "proto" to "TCP",
+                "srcIp" to srcIp,
+                "srcPort" to srcPort.toString(),
+                "dstIp" to dstIp,
+                "dstPort" to dstPort.toString(),
+                "direction" to "out",
+                "sessionState" to "RELAY_LIMIT",
+                "error" to "max_relays_reached",
+                "len" to "0",
+                "ts" to System.currentTimeMillis().toString(),
+            ))
+            return null
+        }
+        val socket = Socket()
+        val candidate = TcpRelaySession(
+            key = key,
+            srcIp = srcIp,
+            srcPort = srcPort,
+            dstIp = dstIp,
+            dstPort = dstPort,
+            socket = socket,
+            isIpv6 = isIpv6,
+        )
+        val existing = tcpRelays.putIfAbsent(key, candidate)
+        if (existing != null) {
+            try { socket.close() } catch (_: Exception) {}
+            return existing
+        }
+
+        tcpRelayExec.submit {
+            try {
+                protect(socket)
+                socket.connect(InetSocketAddress(dstIp, dstPort), 1_500)
+                socket.soTimeout = 3_000
+                candidate.connected = true
+                candidate.connectedAtMs = System.currentTimeMillis()
+                candidate.lastSeenMs = System.currentTimeMillis()
+                candidate.lastServerActivityMs = candidate.lastSeenMs
+
+                emit("flow", mapOf(
+                    "proto" to "TCP",
+                    "srcIp" to srcIp,
+                    "srcPort" to srcPort.toString(),
+                    "dstIp" to dstIp,
+                    "dstPort" to dstPort.toString(),
+                    "direction" to "out",
+                    "sessionState" to "RELAY_CONNECTED",
+                    "len" to "0",
+                    "ts" to System.currentTimeMillis().toString(),
+                ))
+
+                val buf = ByteArray(8192)
+                while (running.get() && candidate.connected) {
+                    val n = try { socket.getInputStream().read(buf) } catch (_: Exception) { -1 }
+                    if (n <= 0) break
+                    candidate.bytesDown.addAndGet(n.toLong())
+                    candidate.pendingDown.addAndGet(n.toLong())
+                    candidate.lastSeenMs = System.currentTimeMillis()
+                    candidate.lastServerActivityMs = candidate.lastSeenMs
+                    val payload = buf.copyOf(n)
+                    sendTcpPacketToTun(
+                        tunOut = tunOut,
+                        isIpv6 = candidate.isIpv6,
+                        srcIp = candidate.dstIp,
+                        dstIp = candidate.srcIp,
+                        srcPort = candidate.dstPort,
+                        dstPort = candidate.srcPort,
+                        seq = candidate.serverNextSeq,
+                        ack = candidate.clientNextSeq,
+                        flags = 0x18, // PSH + ACK
+                        payload = payload,
+                    )
+                    candidate.serverNextSeq = (candidate.serverNextSeq + n.toLong()) and 0xFFFFFFFFL
+                    maybeEmitRelayMetrics(candidate)
+                }
+
+                maybeEmitRelayMetrics(candidate, force = true)
+
+                candidate.sawServerFin = true
+                sendTcpPacketToTun(
+                    tunOut = tunOut,
+                    isIpv6 = candidate.isIpv6,
+                    srcIp = candidate.dstIp,
+                    dstIp = candidate.srcIp,
+                    srcPort = candidate.dstPort,
+                    dstPort = candidate.srcPort,
+                    seq = candidate.serverNextSeq,
+                    ack = candidate.clientNextSeq,
+                    flags = 0x11, // FIN + ACK
+                    payload = ByteArray(0),
+                )
+                candidate.serverNextSeq = (candidate.serverNextSeq + 1L) and 0xFFFFFFFFL
+            } catch (_: Exception) {
+                emit("flow", mapOf(
+                    "proto" to "TCP",
+                    "srcIp" to srcIp,
+                    "srcPort" to srcPort.toString(),
+                    "dstIp" to dstIp,
+                    "dstPort" to dstPort.toString(),
+                    "direction" to "out",
+                    "sessionState" to "RELAY_CONNECT_ERROR",
+                    "error" to "tcp_connect_failed",
+                    "len" to "0",
+                    "ts" to System.currentTimeMillis().toString(),
+                ))
+            } finally {
+                closeTcpRelay(key)
+            }
+        }
+
+        return candidate
+    }
+
+    private fun closeTcpRelay(key: String) {
+        val relay = tcpRelays.remove(key) ?: return
+        relay.connected = false
+        maybeEmitRelayMetrics(relay, force = true)
+        tcpSessions.remove(key)
+        try { relay.socket.close() } catch (_: Exception) {}
+    }
+
+    private fun closeAllTcpRelays() {
+        val keys = tcpRelays.keys.toList()
+        for (k in keys) closeTcpRelay(k)
+    }
+
+    private fun cleanupTcpRelays(nowMs: Long = System.currentTimeMillis()) {
+        val idleCutoff = nowMs - TCP_RELAY_IDLE_TIMEOUT_MS
+        val stale = tcpRelays.entries
+            .filter { (_, relay) ->
+                when {
+                    !relay.connected -> nowMs - relay.createdAtMs > TCP_CONNECT_TIMEOUT_MS
+                    !relay.handshaked -> nowMs - relay.connectedAtMs > TCP_HANDSHAKE_TIMEOUT_MS
+                    relay.sawClientFin || relay.sawServerFin -> nowMs - relay.lastSeenMs > TCP_HALF_CLOSE_TIMEOUT_MS
+                    else -> relay.lastSeenMs < idleCutoff
+                }
+            }
+            .map { it.key }
+        for (key in stale) closeTcpRelay(key)
+
+        val overflow = tcpRelays.size - MAX_TCP_RELAYS
+        if (overflow > 0) {
+            val oldKeys = tcpRelays.entries
+                .sortedBy { it.value.lastSeenMs }
+                .take(overflow)
+                .map { it.key }
+            for (key in oldKeys) closeTcpRelay(key)
+        }
+
+        // Purge stale UDP throttle entries (older than 4× window)
+        val udpCutoff = nowMs - UDP_FLOW_EMIT_THROTTLE_MS * 4
+        udpFlowLastEmit.entries.removeIf { it.value < udpCutoff }
+    }
+
+    private fun maybeEmitRelayMetrics(relay: TcpRelaySession, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val last = relay.lastMetricsEmitMs.get()
+        if (!force && now - last < TCP_METRICS_EMIT_INTERVAL_MS) return
+        if (!relay.lastMetricsEmitMs.compareAndSet(last, now) && !force) return
+
+        val up = relay.pendingUp.getAndSet(0)
+        val down = relay.pendingDown.getAndSet(0)
+        if (!force && up == 0L && down == 0L) return
+
+        emit("flow", mapOf(
+            "proto" to "TCP",
+            "srcIp" to relay.srcIp,
+            "srcPort" to relay.srcPort.toString(),
+            "dstIp" to relay.dstIp,
+            "dstPort" to relay.dstPort.toString(),
+            "direction" to "agg",
+            "sessionState" to "RELAY_METRICS",
+            "upBytes" to up.toString(),
+            "downBytes" to down.toString(),
+            "len" to (up + down).toString(),
+            "ts" to now.toString(),
+        ))
+    }
+
+    private fun sendTcpPacketToTun(
+        tunOut: java.io.FileOutputStream,
+        isIpv6: Boolean,
+        srcIp: String,
+        dstIp: String,
+        srcPort: Int,
+        dstPort: Int,
+        seq: Long,
+        ack: Long,
+        flags: Int,
+        payload: ByteArray,
+    ) {
+        val packet = buildTcpIpPacket(
+            srcIpStr = srcIp,
+            dstIpStr = dstIp,
+            srcPort = srcPort,
+            dstPort = dstPort,
+            seq = seq,
+            ack = ack,
+            flags = flags,
+            payload = payload,
+            forceIpv6 = isIpv6,
+        )
+        synchronized(tunOutLock) { tunOut.write(packet) }
+    }
+
     private fun handleCaptureUdp(
-        pkt: ByteArray, len: Int, ihl: Int,
+        pkt: ByteArray, len: Int, l4Offset: Int,
         srcIp: String, dstIp: String,
         tunOut: java.io.FileOutputStream,
     ) {
-        if (ihl + 8 > len) return
-        val sp     = ((pkt[ihl].toInt()     and 0xFF) shl 8) or (pkt[ihl + 1].toInt() and 0xFF)
-        val dp     = ((pkt[ihl + 2].toInt() and 0xFF) shl 8) or (pkt[ihl + 3].toInt() and 0xFF)
-        val payOff = ihl + 8
+        if (l4Offset + 8 > len) return
+        val sp     = ((pkt[l4Offset].toInt()     and 0xFF) shl 8) or (pkt[l4Offset + 1].toInt() and 0xFF)
+        val dp     = ((pkt[l4Offset + 2].toInt() and 0xFF) shl 8) or (pkt[l4Offset + 3].toInt() and 0xFF)
+        val payOff = l4Offset + 8
         val payLen = len - payOff
         if (payLen <= 0) return
         if (dp == 53) {
             forwardDnsQuery(pkt, payOff, payLen, srcIp, sp, dstIp, tunOut)
         } else {
-            emit("flow", mapOf(
-                "proto"   to "UDP",
-                "srcIp"   to srcIp, "srcPort" to sp.toString(),
-                "dstIp"   to dstIp, "dstPort" to dp.toString(),
-                "len"     to len.toString(),
-                "ts"      to System.currentTimeMillis().toString(),
+            forwardGenericUdp(pkt, payOff, payLen, srcIp, sp, dstIp, dp, tunOut)
+        }
+    }
+
+    private fun forwardGenericUdp(
+        pkt: ByteArray,
+        payOff: Int,
+        payLen: Int,
+        srcIp: String,
+        srcPort: Int,
+        dstIp: String,
+        dstPort: Int,
+        tunOut: java.io.FileOutputStream,
+    ) {
+        val payload = pkt.copyOfRange(payOff, payOff + payLen)
+        val startMs = System.currentTimeMillis()
+        val udpKey = "$srcIp:$srcPort->$dstIp:$dstPort"
+        val lastEmit = udpFlowLastEmit[udpKey] ?: 0L
+        val shouldEmit = (startMs - lastEmit) >= UDP_FLOW_EMIT_THROTTLE_MS
+        if (shouldEmit) udpFlowLastEmit[udpKey] = startMs
+        try {
+            DatagramSocket().use { sock ->
+                protect(sock)
+                sock.soTimeout = 2_000
+                sock.send(
+                    DatagramPacket(
+                        payload,
+                        payload.size,
+                        InetAddress.getByName(dstIp),
+                        dstPort,
+                    )
+                )
+
+                if (shouldEmit) {
+                    emit("flow", mapOf(
+                        "proto"   to "UDP",
+                        "srcIp"   to srcIp,
+                        "srcPort" to srcPort.toString(),
+                        "dstIp"   to dstIp,
+                        "dstPort" to dstPort.toString(),
+                        "direction" to "out",
+                        "len"     to payload.size.toString(),
+                        "ts"      to startMs.toString(),
+                    ))
+                }
+
+                val rbuf = ByteArray(8192)
+                val rpkt = DatagramPacket(rbuf, rbuf.size)
+                sock.receive(rpkt)
+                val resp = rbuf.copyOf(rpkt.length)
+
+                val backPacket = buildUdpIpPacket(
+                    srcIpStr = rpkt.address.hostAddress ?: dstIp,
+                    dstIpStr = srcIp,
+                    srcPort = rpkt.port,
+                    dstPort = srcPort,
+                    payload = resp,
+                )
+                synchronized(tunOutLock) { tunOut.write(backPacket) }
+                // response direction is intentionally not emitted separately;
+                // the outgoing event already represents this exchange.
+            }
+        } catch (_: Exception) {
+            // Emit error only once per throttle window to avoid flooding
+            if (shouldEmit) {
+                emit("flow", mapOf(
+                    "proto"   to "UDP",
+                    "srcIp"   to srcIp,
+                    "srcPort" to srcPort.toString(),
+                    "dstIp"   to dstIp,
+                    "dstPort" to dstPort.toString(),
+                    "direction" to "out",
+                    "error"   to "timeout_or_send_error",
+                    "len"     to payload.size.toString(),
+                    "ts"      to startMs.toString(),
+                ))
+            }
+        }
+    }
+
+    private fun updateTcpSession(
+        srcIp: String,
+        srcPort: Int,
+        dstIp: String,
+        dstPort: Int,
+        flags: Int,
+    ): String {
+        val key = "$srcIp:$srcPort->$dstIp:$dstPort"
+        val now = System.currentTimeMillis()
+
+        val syn = flags and 0x02 != 0
+        val ack = flags and 0x10 != 0
+        val fin = flags and 0x01 != 0
+        val rst = flags and 0x04 != 0
+
+        val state = when {
+            rst -> "RST"
+            fin -> "FIN_WAIT"
+            syn && !ack -> "SYN_SENT"
+            syn && ack -> "SYN_ACK"
+            ack -> "ESTABLISHED"
+            else -> "UNKNOWN"
+        }
+
+        val session = tcpSessions[key]
+        var changed = false
+        if (session == null) {
+            tcpSessions[key] = TcpSessionMeta(state, now, srcIp, srcPort, dstIp, dstPort)
+            changed = true
+        } else {
+            if (session.state != state) {
+                changed = true
+            }
+            session.state = state
+            session.lastSeenMs = now
+        }
+
+        if (rst || fin) {
+            tcpSessions.remove(key)
+        }
+
+        if (tcpSessions.size > 2000) {
+            val toRemove = tcpSessions.entries
+                .sortedBy { it.value.lastSeenMs }
+                .take(tcpSessions.size - 1800)
+                .map { it.key }
+            toRemove.forEach { tcpSessions.remove(it) }
+        }
+
+        if (changed) {
+            emit("tcp_session", mapOf(
+                "id" to key,
+                "state" to state,
+                "srcIp" to srcIp,
+                "srcPort" to srcPort.toString(),
+                "dstIp" to dstIp,
+                "dstPort" to dstPort.toString(),
+                "ts" to now.toString(),
             ))
         }
+
+        return state
     }
 
     /**
@@ -852,16 +1439,33 @@ class GhostVpnService : VpnService() {
     }
 
     /**
-     * Builds a raw IPv4/UDP packet for writing back into the TUN file descriptor.
-     * The IP checksum is computed; the UDP checksum is left at zero (optional in IPv4).
+     * Builds a raw UDP packet (IPv4 or IPv6) for writing back into the TUN.
      */
     private fun buildUdpIpPacket(
         srcIpStr: String, dstIpStr: String,
         srcPort: Int, dstPort: Int,
         payload: ByteArray,
     ): ByteArray {
-        val srcIp  = java.net.InetAddress.getByName(srcIpStr).address
-        val dstIp  = java.net.InetAddress.getByName(dstIpStr).address
+        val srcAddr = java.net.InetAddress.getByName(srcIpStr)
+        val dstAddr = java.net.InetAddress.getByName(dstIpStr)
+        val srcIp = srcAddr.address
+        val dstIp = dstAddr.address
+        return if (srcIp.size == 4 && dstIp.size == 4) {
+            buildUdpIpv4Packet(srcIp, dstIp, srcPort, dstPort, payload)
+        } else if (srcIp.size == 16 && dstIp.size == 16) {
+            buildUdpIpv6Packet(srcIp, dstIp, srcPort, dstPort, payload)
+        } else {
+            throw IllegalArgumentException("IP family mismatch: $srcIpStr -> $dstIpStr")
+        }
+    }
+
+    private fun buildUdpIpv4Packet(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        payload: ByteArray,
+    ): ByteArray {
         val udpLen = 8 + payload.size
         val ipLen  = 20 + udpLen
         val p      = ByteArray(ipLen)
@@ -882,6 +1486,159 @@ class GhostVpnService : VpnService() {
         return p
     }
 
+    private fun buildUdpIpv6Packet(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        payload: ByteArray,
+    ): ByteArray {
+        val udpLen = 8 + payload.size
+        val p = ByteArray(40 + udpLen)
+        p[0] = 0x60.toByte() // Version 6
+        p[4] = (udpLen ushr 8).toByte()
+        p[5] = udpLen.toByte()
+        p[6] = 17 // Next header: UDP
+        p[7] = 64 // Hop limit
+        System.arraycopy(srcIp, 0, p, 8, 16)
+        System.arraycopy(dstIp, 0, p, 24, 16)
+
+        val udpOff = 40
+        p[udpOff] = (srcPort ushr 8).toByte()
+        p[udpOff + 1] = srcPort.toByte()
+        p[udpOff + 2] = (dstPort ushr 8).toByte()
+        p[udpOff + 3] = dstPort.toByte()
+        p[udpOff + 4] = (udpLen ushr 8).toByte()
+        p[udpOff + 5] = udpLen.toByte()
+        p[udpOff + 6] = 0
+        p[udpOff + 7] = 0
+        System.arraycopy(payload, 0, p, udpOff + 8, payload.size)
+
+        val pseudo = ByteArray(40 + udpLen + (udpLen % 2))
+        System.arraycopy(srcIp, 0, pseudo, 0, 16)
+        System.arraycopy(dstIp, 0, pseudo, 16, 16)
+        pseudo[32] = (udpLen ushr 24).toByte()
+        pseudo[33] = (udpLen ushr 16).toByte()
+        pseudo[34] = (udpLen ushr 8).toByte()
+        pseudo[35] = udpLen.toByte()
+        pseudo[39] = 17
+        System.arraycopy(p, udpOff, pseudo, 40, udpLen)
+
+        val csum = internetChecksum(pseudo, 0, pseudo.size).let { if (it == 0) 0xFFFF else it }
+        p[udpOff + 6] = (csum ushr 8).toByte()
+        p[udpOff + 7] = csum.toByte()
+        return p
+    }
+
+    private fun buildTcpIpPacket(
+        srcIpStr: String,
+        dstIpStr: String,
+        srcPort: Int,
+        dstPort: Int,
+        seq: Long,
+        ack: Long,
+        flags: Int,
+        payload: ByteArray,
+        forceIpv6: Boolean,
+    ): ByteArray {
+        val srcAddr = InetAddress.getByName(srcIpStr).address
+        val dstAddr = InetAddress.getByName(dstIpStr).address
+        return if (forceIpv6 || (srcAddr.size == 16 && dstAddr.size == 16)) {
+            buildTcpIpv6Packet(srcAddr, dstAddr, srcPort, dstPort, seq, ack, flags, payload)
+        } else {
+            buildTcpIpv4Packet(srcAddr, dstAddr, srcPort, dstPort, seq, ack, flags, payload)
+        }
+    }
+
+    private fun buildTcpIpv4Packet(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        seq: Long,
+        ack: Long,
+        flags: Int,
+        payload: ByteArray,
+    ): ByteArray {
+        val tcpLen = 20 + payload.size
+        val ipLen = 20 + tcpLen
+        val p = ByteArray(ipLen)
+        p[0] = 0x45.toByte()
+        p[2] = (ipLen ushr 8).toByte(); p[3] = ipLen.toByte()
+        p[8] = 64
+        p[9] = 6
+        System.arraycopy(srcIp, 0, p, 12, 4)
+        System.arraycopy(dstIp, 0, p, 16, 4)
+
+        val tcpOff = 20
+        writeU16(p, tcpOff, srcPort)
+        writeU16(p, tcpOff + 2, dstPort)
+        writeU32(p, tcpOff + 4, seq)
+        writeU32(p, tcpOff + 8, ack)
+        p[tcpOff + 12] = (5 shl 4).toByte()
+        p[tcpOff + 13] = (flags and 0xFF).toByte()
+        writeU16(p, tcpOff + 14, 65535)
+        writeU16(p, tcpOff + 16, 0)
+        writeU16(p, tcpOff + 18, 0)
+        System.arraycopy(payload, 0, p, tcpOff + 20, payload.size)
+
+        val pseudo = ByteArray(12 + tcpLen + (tcpLen % 2))
+        System.arraycopy(srcIp, 0, pseudo, 0, 4)
+        System.arraycopy(dstIp, 0, pseudo, 4, 4)
+        pseudo[8] = 0
+        pseudo[9] = 6
+        writeU16(pseudo, 10, tcpLen)
+        System.arraycopy(p, tcpOff, pseudo, 12, tcpLen)
+        val tcpCsum = internetChecksum(pseudo, 0, pseudo.size)
+        writeU16(p, tcpOff + 16, if (tcpCsum == 0) 0xFFFF else tcpCsum)
+
+        val ipChk = ipv4Checksum(p, 0, 20)
+        writeU16(p, 10, ipChk)
+        return p
+    }
+
+    private fun buildTcpIpv6Packet(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        seq: Long,
+        ack: Long,
+        flags: Int,
+        payload: ByteArray,
+    ): ByteArray {
+        val tcpLen = 20 + payload.size
+        val p = ByteArray(40 + tcpLen)
+        p[0] = 0x60.toByte()
+        writeU16(p, 4, tcpLen)
+        p[6] = 6
+        p[7] = 64
+        System.arraycopy(srcIp, 0, p, 8, 16)
+        System.arraycopy(dstIp, 0, p, 24, 16)
+
+        val tcpOff = 40
+        writeU16(p, tcpOff, srcPort)
+        writeU16(p, tcpOff + 2, dstPort)
+        writeU32(p, tcpOff + 4, seq)
+        writeU32(p, tcpOff + 8, ack)
+        p[tcpOff + 12] = (5 shl 4).toByte()
+        p[tcpOff + 13] = (flags and 0xFF).toByte()
+        writeU16(p, tcpOff + 14, 65535)
+        writeU16(p, tcpOff + 16, 0)
+        writeU16(p, tcpOff + 18, 0)
+        System.arraycopy(payload, 0, p, tcpOff + 20, payload.size)
+
+        val pseudo = ByteArray(40 + tcpLen + (tcpLen % 2))
+        System.arraycopy(srcIp, 0, pseudo, 0, 16)
+        System.arraycopy(dstIp, 0, pseudo, 16, 16)
+        writeU32(pseudo, 32, tcpLen.toLong())
+        pseudo[39] = 6
+        System.arraycopy(p, tcpOff, pseudo, 40, tcpLen)
+        val tcpCsum = internetChecksum(pseudo, 0, pseudo.size)
+        writeU16(p, tcpOff + 16, if (tcpCsum == 0) 0xFFFF else tcpCsum)
+        return p
+    }
+
     private fun ipv4Checksum(data: ByteArray, offset: Int, length: Int): Int {
         var sum = 0L
         var i   = offset
@@ -896,9 +1653,54 @@ class GhostVpnService : VpnService() {
         return sum.inv().toInt() and 0xFFFF
     }
 
-    private fun formatCaptureIp(data: ByteArray, offset: Int): String =
+    private fun internetChecksum(data: ByteArray, offset: Int, length: Int): Int {
+        var sum = 0L
+        var i = offset
+        val end = offset + length
+        while (i + 1 < end) {
+            sum += ((data[i].toInt() and 0xFF).toLong() shl 8) or
+                (data[i + 1].toInt() and 0xFF).toLong()
+            i += 2
+        }
+        if (i < end) {
+            sum += (data[i].toInt() and 0xFF).toLong() shl 8
+        }
+        while (sum ushr 16 != 0L) sum = (sum and 0xFFFF) + (sum ushr 16)
+        return sum.inv().toInt() and 0xFFFF
+    }
+
+    private fun writeU16(buf: ByteArray, off: Int, value: Int) {
+        buf[off] = ((value ushr 8) and 0xFF).toByte()
+        buf[off + 1] = (value and 0xFF).toByte()
+    }
+
+    private fun writeU32(buf: ByteArray, off: Int, value: Long) {
+        val v = value and 0xFFFFFFFFL
+        buf[off] = ((v ushr 24) and 0xFF).toByte()
+        buf[off + 1] = ((v ushr 16) and 0xFF).toByte()
+        buf[off + 2] = ((v ushr 8) and 0xFF).toByte()
+        buf[off + 3] = (v and 0xFF).toByte()
+    }
+
+    private fun readU32(buf: ByteArray, off: Int): Long {
+        return ((buf[off].toLong() and 0xFF) shl 24) or
+            ((buf[off + 1].toLong() and 0xFF) shl 16) or
+            ((buf[off + 2].toLong() and 0xFF) shl 8) or
+            (buf[off + 3].toLong() and 0xFF)
+    }
+
+    private fun formatCaptureIpv4(data: ByteArray, offset: Int): String =
         "${data[offset].toInt() and 0xFF}.${data[offset+1].toInt() and 0xFF}" +
         ".${data[offset+2].toInt() and 0xFF}.${data[offset+3].toInt() and 0xFF}"
+
+    private fun formatCaptureIpv6(data: ByteArray, offset: Int): String {
+        if (offset + 16 > data.size) return "::"
+        return try {
+            InetAddress.getByAddress(data.copyOfRange(offset, offset + 16)).hostAddress
+        } catch (_: Exception) {
+            "::"
+        }
+    }
 
     private fun buildTcpFlagsStr(flags: Int) = buildString {
         if (flags and 0x02 != 0) append("SYN ")
@@ -908,13 +1710,13 @@ class GhostVpnService : VpnService() {
         if (flags and 0x08 != 0) append("PSH ")
     }.trim().ifEmpty { "0x${flags.toString(16)}" }
 
-    /** Returns IPv4 DNS server addresses for the currently active network. */
+    /** Returns DNS server addresses for the currently active network (IPv4 + IPv6). */
     private fun detectSystemDns(): List<String> {
         val result = mutableListOf<String>()
         try {
             val cm    = getSystemService(android.net.ConnectivityManager::class.java)
             val props = cm.getLinkProperties(cm.activeNetwork ?: return result) ?: return result
-            props.dnsServers.filterIsInstance<java.net.Inet4Address>().forEach {
+            props.dnsServers.forEach {
                 it.hostAddress?.let { ip -> result.add(ip) }
             }
         } catch (_: Exception) {}
@@ -923,15 +1725,93 @@ class GhostVpnService : VpnService() {
 
     // ──────────────────────────────────────────────────────────────────────────
     private fun emit(type: String, data: Any) {
-        val sink    = eventSink ?: return
-        val payload = mapOf("type" to type, "data" to data)
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            sink.success(payload)
+        if (!running.get() &&
+            type != "capture_stopped" &&
+            type != "capture_error" &&
+            type != "done" &&
+            type != "error") {
+            return
         }
+
+        // Drop high-frequency telemetry when queue is already backlogged.
+        if ((type == "flow" || type == "tcp_session") && eventQueueSize.get() >= MAX_FLOW_QUEUE) {
+            droppedFlowEvents.incrementAndGet()
+            return
+        }
+
+        val payload = mapOf("type" to type, "data" to data)
+        eventQueue.add(payload)
+        eventQueueSize.incrementAndGet()
+        scheduleDrain()
+    }
+
+    private fun scheduleDrain() {
+        if (drainScheduled.compareAndSet(false, true)) {
+            mainHandler.post(drainRunnable)
+        }
+    }
+
+    private val drainRunnable = object : Runnable {
+        override fun run() {
+            val sink = eventSink
+            if (sink == null) {
+                clearEventQueue()
+                drainScheduled.set(false)
+                return
+            }
+
+            val now = System.currentTimeMillis()
+            if (now - lastDiagEmitMs >= DIAG_EMIT_INTERVAL_MS) {
+                lastDiagEmitMs = now
+                sink.success(
+                    mapOf(
+                        "type" to "diag",
+                        "data" to mapOf(
+                            "queueSize" to eventQueueSize.get().toString(),
+                            "flowDropped" to droppedFlowEvents.get().toString(),
+                            "activeRelays" to tcpRelays.size.toString(),
+                            "running" to running.get().toString(),
+                        ),
+                    ),
+                )
+            }
+
+            var sent = 0
+            while (sent < MAX_EVENTS_PER_DRAIN) {
+                val evt = eventQueue.poll() ?: break
+                eventQueueSize.decrementAndGet()
+                sink.success(evt)
+                sent++
+            }
+
+            if (eventQueue.isEmpty()) {
+                drainScheduled.set(false)
+                // Lost race: new events arrived after we checked empty.
+                if (eventQueue.isNotEmpty() && drainScheduled.compareAndSet(false, true)) {
+                    mainHandler.post(this)
+                }
+            } else {
+                // Yield to avoid starving UI and keep queue moving.
+                mainHandler.postDelayed(this, 8)
+            }
+        }
+    }
+
+    private fun clearEventQueue() {
+        eventQueue.clear()
+        eventQueueSize.set(0)
     }
 
     private fun teardown() {
         running.set(false)
+        closeAllTcpRelays()
+        tcpSessions.clear()
+        udpFlowLastEmit.clear()
+        mainHandler.removeCallbacks(drainRunnable)
+        drainScheduled.set(false)
+        clearEventQueue()
+        droppedFlowEvents.set(0)
+        lastDiagEmitMs = 0L
         try { tun?.close() } catch (_: Exception) {}
         tun = null
         stopSelf()

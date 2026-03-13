@@ -78,6 +78,10 @@ class NetworkFlowEvent {
     required this.dstIp,
     this.dstPort,
     this.tcpFlags,
+    this.sessionState,
+    this.direction,
+    this.latencyMs,
+    this.error,
     required this.length,
     required this.timestamp,
   });
@@ -92,6 +96,10 @@ class NetworkFlowEvent {
       dstIp: d['dstIp'] ?? '',
       dstPort: int.tryParse(d['dstPort'] ?? ''),
       tcpFlags: d['flags'],
+      sessionState: d['sessionState'],
+      direction: d['direction'],
+      latencyMs: int.tryParse(d['latencyMs'] ?? ''),
+      error: d['error'],
       length: int.tryParse(d['len'] ?? '0') ?? 0,
       timestamp: DateTime.fromMillisecondsSinceEpoch(
         int.tryParse(d['ts'] ?? '0') ?? 0,
@@ -110,6 +118,18 @@ class NetworkFlowEvent {
   /// TCP flags string, e.g. `"SYN"`, `"SYN ACK"`, `"FIN ACK"`.
   /// `null` for non-TCP events.
   final String? tcpFlags;
+
+  /// TCP session-table state produced by native capture service.
+  final String? sessionState;
+
+  /// Packet direction hint when available (`in`/`out`).
+  final String? direction;
+
+  /// Optional latency value (mostly for UDP request/response pairs).
+  final int? latencyMs;
+
+  /// Optional forwarding/processing error marker.
+  final String? error;
 
   /// IP packet length in bytes.
   final int length;

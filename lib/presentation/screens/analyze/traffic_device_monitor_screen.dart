@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -16,7 +17,206 @@ import '../../../services/vpn/vpn_bridge.dart';
 
 enum TrafficFilter { all, dns, dnsErrors, tcp, udp, icmp }
 
+enum CaptureMode { fullPacket }
+
+enum TrafficViewMode { raw, logical }
+
 enum TrafficEventKind { dns, flow }
+
+class LogicalSessionItem {
+  const LogicalSessionItem({
+    required this.kind,
+    required this.protocol,
+    required this.startTime,
+    required this.endTime,
+    required this.label,
+    required this.subtitle,
+    required this.eventCount,
+    required this.bytesUp,
+    required this.bytesDown,
+    required this.packetCountUp,
+    required this.packetCountDown,
+    this.lastLatencyMs,
+    this.lastState,
+    this.domain,
+  });
+
+  final TrafficEventKind kind;
+  final String protocol;
+  final DateTime startTime;
+  final DateTime endTime;
+  final String label;
+  final String subtitle;
+  final int eventCount;
+  final int bytesUp;
+  final int bytesDown;
+  final int packetCountUp;
+  final int packetCountDown;
+  final int? lastLatencyMs;
+  final String? lastState;
+  final String? domain;
+
+  Map<String, Object?> toMap() => {
+    'kind': kind.name,
+    'protocol': protocol,
+    'startTime': startTime.toIso8601String(),
+    'endTime': endTime.toIso8601String(),
+    'label': label,
+    'subtitle': subtitle,
+    'eventCount': eventCount,
+    'bytesUp': bytesUp,
+    'bytesDown': bytesDown,
+    'packetCountUp': packetCountUp,
+    'packetCountDown': packetCountDown,
+    'lastLatencyMs': lastLatencyMs,
+    'lastState': lastState,
+    'domain': domain,
+  };
+}
+
+class _LogicalSessionBuilder {
+  _LogicalSessionBuilder({
+    required this.kind,
+    required this.protocol,
+    required this.startTime,
+    required this.label,
+    required this.subtitle,
+    this.domain,
+  }) : endTime = startTime;
+
+  final TrafficEventKind kind;
+  final String protocol;
+  final DateTime startTime;
+  DateTime endTime;
+  final String label;
+  final String subtitle;
+  final String? domain;
+  int eventCount = 0;
+  int bytesUp = 0;
+  int bytesDown = 0;
+  int packetCountUp = 0;
+  int packetCountDown = 0;
+  int? lastLatencyMs;
+  String? lastState;
+
+  LogicalSessionItem toItem() => LogicalSessionItem(
+    kind: kind,
+    protocol: protocol,
+    startTime: startTime,
+    endTime: endTime,
+    label: label,
+    subtitle: subtitle,
+    eventCount: eventCount,
+    bytesUp: bytesUp,
+    bytesDown: bytesDown,
+    packetCountUp: packetCountUp,
+    packetCountDown: packetCountDown,
+    lastLatencyMs: lastLatencyMs,
+    lastState: lastState,
+    domain: domain,
+  );
+}
+
+const Duration _udpLogicalWindow = Duration(seconds: 3);
+const Duration _tcpLogicalWindow = Duration(seconds: 12);
+const Duration _dnsLogicalWindow = Duration(seconds: 10);
+
+List<LogicalSessionItem> buildLogicalSessions(List<TrafficEventItem> events) {
+  final ordered = [...events]
+    ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+  final builders = <String, _LogicalSessionBuilder>{};
+  final sessions = <LogicalSessionItem>[];
+
+  String normalizedEndpoints(String left, String right) {
+    final pair = [left, right]..sort();
+    return '${pair[0]}|${pair[1]}';
+  }
+
+  void flushBuilder(String key) {
+    final builder = builders.remove(key);
+    if (builder != null) sessions.add(builder.toItem());
+  }
+
+  for (final event in ordered) {
+    if (event.kind == TrafficEventKind.dns) {
+      final dns = event.dns!;
+      final key = 'dns|${dns.domain}|${dns.queryType}|${dns.dnsServer}';
+      final current = builders[key];
+      if (current != null &&
+          event.timestamp.difference(current.endTime) > _dnsLogicalWindow) {
+        flushBuilder(key);
+      }
+
+      final builder = builders.putIfAbsent(
+        key,
+        () => _LogicalSessionBuilder(
+          kind: TrafficEventKind.dns,
+          protocol: 'DNS',
+          startTime: event.timestamp,
+          label: dns.domain,
+          subtitle: '${dns.queryType} via ${dns.dnsServer}',
+          domain: dns.domain,
+        ),
+      );
+      builder.endTime = event.timestamp;
+      builder.eventCount += 1;
+      builder.packetCountUp += 1;
+      builder.lastLatencyMs = dns.latencyMs;
+      if (dns.isError) builder.lastState = 'TIMEOUT';
+      continue;
+    }
+
+    final flow = event.flow!;
+    final left = '${flow.srcIp}:${flow.srcPort ?? '-'}';
+    final right = '${flow.dstIp}:${flow.dstPort ?? '-'}';
+    final baseKey = '${flow.protocol}|${normalizedEndpoints(left, right)}';
+    final window = switch (flow.protocol) {
+      'UDP' => _udpLogicalWindow,
+      'TCP' => _tcpLogicalWindow,
+      _ => const Duration(seconds: 6),
+    };
+
+    final current = builders[baseKey];
+    if (current != null &&
+        event.timestamp.difference(current.endTime) > window) {
+      flushBuilder(baseKey);
+    }
+
+    final domain = event.resolvedDomain;
+    final builder = builders.putIfAbsent(
+      baseKey,
+      () => _LogicalSessionBuilder(
+        kind: TrafficEventKind.flow,
+        protocol: flow.protocol,
+        startTime: event.timestamp,
+        label: domain != null && domain.isNotEmpty
+            ? domain
+            : '$left <-> $right',
+        subtitle: '$left <-> $right',
+        domain: domain,
+      ),
+    );
+
+    builder.endTime = event.timestamp;
+    builder.eventCount += 1;
+    builder.lastLatencyMs = flow.latencyMs ?? builder.lastLatencyMs;
+    builder.lastState = flow.sessionState ?? flow.error ?? builder.lastState;
+    if (flow.direction == 'in') {
+      builder.packetCountDown += 1;
+      builder.bytesDown += flow.length;
+    } else {
+      builder.packetCountUp += 1;
+      builder.bytesUp += flow.length;
+    }
+  }
+
+  for (final key in builders.keys.toList(growable: false)) {
+    flushBuilder(key);
+  }
+
+  sessions.sort((a, b) => b.endTime.compareTo(a.endTime));
+  return sessions;
+}
 
 class TrafficEventItem {
   const TrafficEventItem._({
@@ -24,6 +224,7 @@ class TrafficEventItem {
     required this.timestamp,
     this.dns,
     this.flow,
+    this.resolvedDomain,
   });
 
   factory TrafficEventItem.fromDns(DnsEvent event) => TrafficEventItem._(
@@ -32,17 +233,21 @@ class TrafficEventItem {
     dns: event,
   );
 
-  factory TrafficEventItem.fromFlow(NetworkFlowEvent event) =>
-      TrafficEventItem._(
-        kind: TrafficEventKind.flow,
-        timestamp: event.timestamp,
-        flow: event,
-      );
+  factory TrafficEventItem.fromFlow(
+    NetworkFlowEvent event, {
+    String? resolvedDomain,
+  }) => TrafficEventItem._(
+    kind: TrafficEventKind.flow,
+    timestamp: event.timestamp,
+    flow: event,
+    resolvedDomain: resolvedDomain,
+  );
 
   final TrafficEventKind kind;
   final DateTime timestamp;
   final DnsEvent? dns;
   final NetworkFlowEvent? flow;
+  final String? resolvedDomain;
 }
 
 class TrafficDeviceMonitorState {
@@ -52,8 +257,12 @@ class TrafficDeviceMonitorState {
     this.isPaused = false,
     this.error,
     this.filter = TrafficFilter.all,
+    this.captureMode = CaptureMode.fullPacket,
     this.searchQuery = '',
     this.events = const [],
+    this.diagQueueSize = 0,
+    this.diagFlowDropped = 0,
+    this.diagActiveRelays = 0,
   });
 
   final bool isStarting;
@@ -61,8 +270,12 @@ class TrafficDeviceMonitorState {
   final bool isPaused;
   final String? error;
   final TrafficFilter filter;
+  final CaptureMode captureMode;
   final String searchQuery;
   final List<TrafficEventItem> events;
+  final int diagQueueSize;
+  final int diagFlowDropped;
+  final int diagActiveRelays;
 
   TrafficDeviceMonitorState copyWith({
     bool? isStarting,
@@ -71,8 +284,12 @@ class TrafficDeviceMonitorState {
     String? error,
     bool clearError = false,
     TrafficFilter? filter,
+    CaptureMode? captureMode,
     String? searchQuery,
     List<TrafficEventItem>? events,
+    int? diagQueueSize,
+    int? diagFlowDropped,
+    int? diagActiveRelays,
   }) {
     return TrafficDeviceMonitorState(
       isStarting: isStarting ?? this.isStarting,
@@ -80,8 +297,12 @@ class TrafficDeviceMonitorState {
       isPaused: isPaused ?? this.isPaused,
       error: clearError ? null : (error ?? this.error),
       filter: filter ?? this.filter,
+      captureMode: captureMode ?? this.captureMode,
       searchQuery: searchQuery ?? this.searchQuery,
       events: events ?? this.events,
+      diagQueueSize: diagQueueSize ?? this.diagQueueSize,
+      diagFlowDropped: diagFlowDropped ?? this.diagFlowDropped,
+      diagActiveRelays: diagActiveRelays ?? this.diagActiveRelays,
     );
   }
 }
@@ -91,8 +312,14 @@ class TrafficDeviceMonitorNotifier
   TrafficDeviceMonitorNotifier() : super(const TrafficDeviceMonitorState());
 
   StreamSubscription<VpnScanResult>? _sub;
+  final Map<String, String> _domainByIp = <String, String>{};
+  // TCP flow events are upserted by 5-tuple key so each connection shows
+  // as a single live entry instead of flooding the list with RELAY_METRICS.
+  final Map<String, TrafficEventItem> _tcpFlowByKey = {};
+  // DNS + UDP + ICMP events kept in chronological order.
+  final List<TrafficEventItem> _otherEvents = [];
 
-  static const int _maxEvents = 2000;
+  static const int _maxOtherEvents = 4000;
 
   Future<void> start() async {
     if (state.isRunning || state.isStarting) return;
@@ -113,7 +340,7 @@ class TrafficDeviceMonitorNotifier
     }
 
     await _sub?.cancel();
-    _sub = VpnBridge.startCapture().listen(
+    _sub = VpnBridge.startCapture(mode: 'full').listen(
       _handleResult,
       onError: (Object e) {
         state = state.copyWith(
@@ -144,7 +371,13 @@ class TrafficDeviceMonitorNotifier
     state = state.copyWith(isPaused: !state.isPaused);
   }
 
+  // Expose DNS map for stats resolution.
+  Map<String, String> get domainByIp => Map.unmodifiable(_domainByIp);
+
   void clearEvents() {
+    _domainByIp.clear();
+    _tcpFlowByKey.clear();
+    _otherEvents.clear();
     state = state.copyWith(events: const []);
   }
 
@@ -193,6 +426,9 @@ class TrafficDeviceMonitorNotifier
           f.dstIp.toLowerCase().contains(q) ||
           (f.srcPort?.toString().contains(q) ?? false) ||
           (f.dstPort?.toString().contains(q) ?? false) ||
+          ((f.sessionState ?? '').toLowerCase().contains(q)) ||
+          ((f.direction ?? '').toLowerCase().contains(q)) ||
+          ((f.error ?? '').toLowerCase().contains(q)) ||
           (f.tcpFlags?.toLowerCase().contains(q) ?? false);
     }
 
@@ -223,6 +459,11 @@ class TrafficDeviceMonitorNotifier
         'srcPort': f.srcPort,
         'dstIp': f.dstIp,
         'dstPort': f.dstPort,
+        'resolvedDomain': e.resolvedDomain,
+        'sessionState': f.sessionState,
+        'direction': f.direction,
+        'latencyMs': f.latencyMs,
+        'error': f.error,
         'tcpFlags': f.tcpFlags,
         'length': f.length,
       };
@@ -273,7 +514,19 @@ class TrafficDeviceMonitorNotifier
             esc(f.protocol),
             esc('${f.srcIp}:${f.srcPort ?? '-'}'),
             esc('${f.dstIp}:${f.dstPort ?? '-'}'),
-            esc(f.tcpFlags ?? ''),
+            esc(
+              [
+                if ((e.resolvedDomain ?? '').isNotEmpty)
+                  'domain=${e.resolvedDomain}',
+                if ((f.tcpFlags ?? '').isNotEmpty) f.tcpFlags!,
+                if ((f.sessionState ?? '').isNotEmpty)
+                  'state=${f.sessionState}',
+                if ((f.direction ?? '').isNotEmpty) 'dir=${f.direction}',
+                if ((f.latencyMs?.toString() ?? '').isNotEmpty)
+                  'lat=${f.latencyMs}ms',
+                if ((f.error ?? '').isNotEmpty) 'err=${f.error}',
+              ].join(' | '),
+            ),
             f.length,
             '',
             0,
@@ -311,26 +564,68 @@ class TrafficDeviceMonitorNotifier
         );
       case VpnResultType.dns:
         if (!state.isPaused) {
-          _append(TrafficEventItem.fromDns(DnsEvent.fromVpnResult(result)));
+          final dns = DnsEvent.fromVpnResult(result);
+          _rememberDnsMapping(dns);
+          _appendOther(TrafficEventItem.fromDns(dns));
         }
       case VpnResultType.flow:
         if (!state.isPaused) {
-          _append(
-            TrafficEventItem.fromFlow(NetworkFlowEvent.fromVpnResult(result)),
+          final flow = NetworkFlowEvent.fromVpnResult(result);
+          final item = TrafficEventItem.fromFlow(
+            flow,
+            resolvedDomain: _domainByIp[flow.dstIp],
           );
+          if (flow.protocol.toUpperCase() == 'TCP') {
+            // Upsert: one live entry per TCP connection, updated in place.
+            final key =
+                '${flow.srcIp}:${flow.srcPort}->${flow.dstIp}:${flow.dstPort}';
+            _tcpFlowByKey[key] = item;
+            _rebuildEvents();
+          } else {
+            _appendOther(item);
+          }
         }
+      case VpnResultType.diag:
+        state = state.copyWith(
+          diagQueueSize: int.tryParse(result.data['queueSize'] ?? '0') ?? 0,
+          diagFlowDropped: int.tryParse(result.data['flowDropped'] ?? '0') ?? 0,
+          diagActiveRelays:
+              int.tryParse(result.data['activeRelays'] ?? '0') ?? 0,
+        );
       default:
         // Ignore discovery-only event types in this screen.
         break;
     }
   }
 
-  void _append(TrafficEventItem item) {
-    final list = [...state.events, item];
-    if (list.length > _maxEvents) {
-      list.removeRange(0, list.length - _maxEvents);
+  void _appendOther(TrafficEventItem item) {
+    _otherEvents.add(item);
+    if (_otherEvents.length > _maxOtherEvents) {
+      _otherEvents.removeRange(0, _otherEvents.length - _maxOtherEvents);
     }
-    state = state.copyWith(events: list);
+    _rebuildEvents();
+  }
+
+  void _rebuildEvents() {
+    // Merge chronologically: DNS/UDP/ICMP list + one-entry-per-TCP-connection.
+    final combined = [..._otherEvents, ..._tcpFlowByKey.values]
+      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    state = state.copyWith(events: combined);
+  }
+
+  void _rememberDnsMapping(DnsEvent dns) {
+    if (dns.domain.isEmpty || dns.answers.isEmpty) return;
+    for (final answer in dns.answers) {
+      if (answer.isEmpty || answer.startsWith('→')) continue;
+      _domainByIp[answer] = dns.domain;
+    }
+    if (_domainByIp.length > 800) {
+      final toRemove = _domainByIp.length - 800;
+      final keys = _domainByIp.keys.take(toRemove).toList(growable: false);
+      for (final key in keys) {
+        _domainByIp.remove(key);
+      }
+    }
   }
 
   @override
@@ -358,6 +653,7 @@ class TrafficDeviceMonitorScreen extends ConsumerStatefulWidget {
 class _TrafficDeviceMonitorScreenState
     extends ConsumerState<TrafficDeviceMonitorScreen> {
   final _searchCtrl = TextEditingController();
+  TrafficViewMode _viewMode = TrafficViewMode.raw;
 
   @override
   void dispose() {
@@ -370,7 +666,9 @@ class _TrafficDeviceMonitorScreenState
     final state = ref.watch(trafficDeviceMonitorProvider);
     final notifier = ref.read(trafficDeviceMonitorProvider.notifier);
     final visibleEvents = notifier.visibleEvents();
-    final stats = _TrafficStats.from(visibleEvents);
+    final logicalSessions = _visibleLogicalSessions(visibleEvents, state);
+    // Stats always reflect ALL events, independent of the active filter/search.
+    final stats = _TrafficStats.from(state.events, notifier.domainByIp);
 
     return Scaffold(
       backgroundColor: CyberpunkColors.background,
@@ -391,6 +689,9 @@ class _TrafficDeviceMonitorScreenState
                   isRunning: state.isRunning,
                   isStarting: state.isStarting,
                   isPaused: state.isPaused,
+                  diagQueueSize: state.diagQueueSize,
+                  diagFlowDropped: state.diagFlowDropped,
+                  diagActiveRelays: state.diagActiveRelays,
                   onStartStop: () {
                     if (state.isRunning) {
                       notifier.stop();
@@ -406,6 +707,30 @@ class _TrafficDeviceMonitorScreenState
                 const SizedBox(height: 12),
 
                 _StatsSection(stats: stats).animate().fadeIn(delay: 60.ms),
+                const SizedBox(height: 12),
+
+                SegmentedButton<TrafficViewMode>(
+                  segments: const [
+                    ButtonSegment<TrafficViewMode>(
+                      value: TrafficViewMode.raw,
+                      icon: Icon(Icons.list_alt, size: 16),
+                      label: Text('Raw Events'),
+                    ),
+                    ButtonSegment<TrafficViewMode>(
+                      value: TrafficViewMode.logical,
+                      icon: Icon(Icons.merge_type, size: 16),
+                      label: Text('Logical Sessions'),
+                    ),
+                  ],
+                  selected: {_viewMode},
+                  onSelectionChanged: (selection) {
+                    if (selection.isNotEmpty) {
+                      setState(() {
+                        _viewMode = selection.first;
+                      });
+                    }
+                  },
+                ).animate().fadeIn(delay: 80.ms),
                 const SizedBox(height: 12),
 
                 TextField(
@@ -443,21 +768,213 @@ class _TrafficDeviceMonitorScreenState
                 if (state.error != null)
                   _ErrorCard(message: state.error!).animate().fadeIn(),
 
-                if (visibleEvents.isEmpty)
+                if (_viewMode == TrafficViewMode.raw && visibleEvents.isEmpty)
                   _EmptyState(
                     isRunning: state.isRunning,
                     isPaused: state.isPaused,
                   ).animate().fadeIn(),
 
-                ...visibleEvents.reversed.map(
-                  (e) => _EventTile(item: e).animate().fadeIn(duration: 160.ms),
-                ),
+                if (_viewMode == TrafficViewMode.logical &&
+                    logicalSessions.isEmpty)
+                  _LogicalEmptyState(
+                    isRunning: state.isRunning,
+                    isPaused: state.isPaused,
+                  ).animate().fadeIn(),
+
+                ...switch (_viewMode) {
+                  TrafficViewMode.raw => visibleEvents.reversed.map(
+                    (e) => _EventTile(
+                      item: e,
+                      onTap: () => _showEventDetails(context, e),
+                    ).animate().fadeIn(duration: 160.ms),
+                  ),
+                  TrafficViewMode.logical => logicalSessions.map(
+                    (session) => _LogicalSessionTile(
+                      session: session,
+                      onTap: () => _showLogicalSessionDetails(context, session),
+                    ).animate().fadeIn(duration: 160.ms),
+                  ),
+                },
               ],
             ),
           ),
         ],
       ),
     );
+  }
+
+  Future<void> _showEventDetails(
+    BuildContext context,
+    TrafficEventItem event,
+  ) async {
+    final data = _eventToMap(event);
+    final pretty = const JsonEncoder.withIndent('  ').convert(data);
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: CyberpunkColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    'Event Details',
+                    style: Theme.of(ctx).textTheme.titleMedium,
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    tooltip: 'Copy JSON',
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: pretty));
+                      if (ctx.mounted) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          const SnackBar(content: Text('Details copied')),
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.copy_all, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    pretty,
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 11,
+                      color: CyberpunkColors.textPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<LogicalSessionItem> _visibleLogicalSessions(
+    List<TrafficEventItem> filteredRawEvents,
+    TrafficDeviceMonitorState state,
+  ) {
+    final q = state.searchQuery.toLowerCase();
+    return buildLogicalSessions(filteredRawEvents)
+        .where((session) {
+          if (q.isEmpty) return true;
+          return session.protocol.toLowerCase().contains(q) ||
+              session.label.toLowerCase().contains(q) ||
+              session.subtitle.toLowerCase().contains(q) ||
+              (session.domain ?? '').toLowerCase().contains(q) ||
+              (session.lastState ?? '').toLowerCase().contains(q);
+        })
+        .toList(growable: false);
+  }
+
+  Future<void> _showLogicalSessionDetails(
+    BuildContext context,
+    LogicalSessionItem session,
+  ) async {
+    final pretty = const JsonEncoder.withIndent('  ').convert(session.toMap());
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: CyberpunkColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    'Logical Session',
+                    style: Theme.of(ctx).textTheme.titleMedium,
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    tooltip: 'Copy JSON',
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: pretty));
+                      if (ctx.mounted) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          const SnackBar(content: Text('Details copied')),
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.copy_all, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    pretty,
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 11,
+                      color: CyberpunkColors.textPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Map<String, Object?> _eventToMap(TrafficEventItem event) {
+    if (event.kind == TrafficEventKind.dns) {
+      final d = event.dns!;
+      return {
+        'kind': 'dns',
+        'timestamp': d.timestamp.toIso8601String(),
+        'domain': d.domain,
+        'queryType': d.queryType,
+        'answers': d.answers,
+        'dnsServer': d.dnsServer,
+        'latencyMs': d.latencyMs,
+        'isError': d.isError,
+      };
+    }
+
+    final f = event.flow!;
+    return {
+      'kind': 'flow',
+      'timestamp': f.timestamp.toIso8601String(),
+      'protocol': f.protocol,
+      'srcIp': f.srcIp,
+      'srcPort': f.srcPort,
+      'dstIp': f.dstIp,
+      'dstPort': f.dstPort,
+      'resolvedDomain': event.resolvedDomain,
+      'sessionState': f.sessionState,
+      'direction': f.direction,
+      'latencyMs': f.latencyMs,
+      'error': f.error,
+      'tcpFlags': f.tcpFlags,
+      'length': f.length,
+    };
   }
 }
 
@@ -466,6 +983,9 @@ class _HeaderCard extends StatelessWidget {
     required this.isRunning,
     required this.isStarting,
     required this.isPaused,
+    required this.diagQueueSize,
+    required this.diagFlowDropped,
+    required this.diagActiveRelays,
     required this.onStartStop,
     required this.onPauseResume,
     required this.onClear,
@@ -476,6 +996,9 @@ class _HeaderCard extends StatelessWidget {
   final bool isRunning;
   final bool isStarting;
   final bool isPaused;
+  final int diagQueueSize;
+  final int diagFlowDropped;
+  final int diagActiveRelays;
   final VoidCallback onStartStop;
   final VoidCallback onPauseResume;
   final VoidCallback onClear;
@@ -497,6 +1020,54 @@ class _HeaderCard extends StatelessWidget {
           Text(
             'Monitor del traffico del telefono in tempo reale',
             style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              'Full packet mode attivo: UDP forward (IPv4/IPv6), TCP/ICMP tracciati.',
+              style: Theme.of(context).textTheme.labelSmall,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            decoration: BoxDecoration(
+              color: CyberpunkColors.surfaceVariant,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: CyberpunkColors.border),
+            ),
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 6,
+              children: [
+                Text(
+                  'diag.queue=$diagQueueSize',
+                  style: const TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    fontSize: 11,
+                    color: CyberpunkColors.textSecondary,
+                  ),
+                ),
+                Text(
+                  'diag.drop=$diagFlowDropped',
+                  style: const TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    fontSize: 11,
+                    color: CyberpunkColors.warning,
+                  ),
+                ),
+                Text(
+                  'diag.relays=$diagActiveRelays',
+                  style: const TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    fontSize: 11,
+                    color: CyberpunkColors.secondary,
+                  ),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 10),
           Wrap(
@@ -574,6 +1145,28 @@ class _StatsSection extends StatelessWidget {
               label: 'DNS TIMEOUT',
               value: '${stats.dnsTimeoutPercent.toStringAsFixed(0)}%',
               color: CyberpunkColors.warning,
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            _StatCard(
+              label: 'DNS',
+              value: '${stats.dnsCount}',
+              color: CyberpunkColors.secondary,
+            ),
+            const SizedBox(width: 8),
+            _StatCard(
+              label: 'TCP DST',
+              value: '${stats.tcpCount}',
+              color: Colors.blueAccent,
+            ),
+            const SizedBox(width: 8),
+            _StatCard(
+              label: 'UDP DST/ICMP',
+              value: '${stats.udpCount}/${stats.icmpCount}',
+              color: CyberpunkColors.dual,
             ),
           ],
         ),
@@ -802,10 +1395,40 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
+class _LogicalEmptyState extends StatelessWidget {
+  const _LogicalEmptyState({required this.isRunning, required this.isPaused});
+
+  final bool isRunning;
+  final bool isPaused;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: CyberpunkColors.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: CyberpunkColors.border),
+      ),
+      child: Text(
+        isRunning
+            ? (isPaused
+                  ? 'Capture paused. No logical sessions are updating.'
+                  : 'Waiting for enough packets to build logical sessions.')
+            : 'Press Start to build logical sessions.',
+        style: Theme.of(context).textTheme.bodySmall,
+        textAlign: TextAlign.center,
+      ),
+    );
+  }
+}
+
 class _EventTile extends StatelessWidget {
-  const _EventTile({required this.item});
+  const _EventTile({required this.item, required this.onTap});
 
   final TrafficEventItem item;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -813,62 +1436,66 @@ class _EventTile extends StatelessWidget {
 
     if (item.kind == TrafficEventKind.dns) {
       final d = item.dns!;
-      return Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: CyberpunkColors.surface,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: d.isError
-                ? CyberpunkColors.danger.withAlpha(90)
-                : CyberpunkColors.secondary.withAlpha(90),
-          ),
-        ),
-        child: Row(
-          children: [
-            _Badge(
-              label: d.isError ? 'DNS!' : 'DNS',
+      return InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: CyberpunkColors.surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
               color: d.isError
-                  ? CyberpunkColors.danger
-                  : CyberpunkColors.secondary,
+                  ? CyberpunkColors.danger.withAlpha(90)
+                  : CyberpunkColors.secondary.withAlpha(90),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    d.domain,
-                    style: const TextStyle(
-                      fontFamily: 'JetBrainsMono',
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                      color: CyberpunkColors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    '${d.queryType} -> ${d.answers.isEmpty ? '-' : d.answers.join(', ')}',
-                    style: const TextStyle(
-                      fontFamily: 'JetBrainsMono',
-                      fontSize: 11,
-                      color: CyberpunkColors.textSecondary,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'dns=${d.dnsServer}  latency=${d.latencyMs}ms  $time',
-                    style: const TextStyle(
-                      fontFamily: 'JetBrainsMono',
-                      fontSize: 10,
-                      color: CyberpunkColors.textSecondary,
-                    ),
-                  ),
-                ],
+          ),
+          child: Row(
+            children: [
+              _Badge(
+                label: d.isError ? 'DNS!' : 'DNS',
+                color: d.isError
+                    ? CyberpunkColors.danger
+                    : CyberpunkColors.secondary,
               ),
-            ),
-          ],
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      d.domain,
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                        color: CyberpunkColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${d.queryType} -> ${d.answers.isEmpty ? '-' : d.answers.join(', ')}',
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontSize: 11,
+                        color: CyberpunkColors.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'dns=${d.dnsServer}  latency=${d.latencyMs}ms  $time',
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontSize: 10,
+                        color: CyberpunkColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -881,44 +1508,79 @@ class _EventTile extends StatelessWidget {
       _ => CyberpunkColors.textSecondary,
     };
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: CyberpunkColors.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: color.withAlpha(110)),
-      ),
-      child: Row(
-        children: [
-          _Badge(label: f.protocol, color: color),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '${f.srcIp}:${f.srcPort ?? '-'} -> ${f.dstIp}:${f.dstPort ?? '-'}',
-                  style: const TextStyle(
-                    fontFamily: 'JetBrainsMono',
-                    fontWeight: FontWeight.w700,
-                    fontSize: 12,
-                    color: CyberpunkColors.textPrimary,
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: CyberpunkColors.surface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: color.withAlpha(110)),
+        ),
+        child: Row(
+          children: [
+            _Badge(label: f.protocol, color: color),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${f.srcIp}:${f.srcPort ?? '-'} -> ${f.dstIp}:${f.dstPort ?? '-'}',
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                      color: CyberpunkColors.textPrimary,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  'len=${f.length}  ${f.tcpFlags ?? ''}  $time',
-                  style: const TextStyle(
-                    fontFamily: 'JetBrainsMono',
-                    fontSize: 11,
-                    color: CyberpunkColors.textSecondary,
+                  if ((item.resolvedDomain ?? '').isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      'domain=${item.resolvedDomain}',
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontSize: 10,
+                        color: CyberpunkColors.secondary,
+                      ),
+                    ),
+                  ],
+                  if ((f.sessionState ?? '').isNotEmpty ||
+                      (f.direction ?? '').isNotEmpty ||
+                      (f.error ?? '').isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      [
+                        if ((f.sessionState ?? '').isNotEmpty)
+                          'state=${f.sessionState}',
+                        if ((f.direction ?? '').isNotEmpty)
+                          'dir=${f.direction}',
+                        if ((f.error ?? '').isNotEmpty) 'err=${f.error}',
+                        if (f.latencyMs != null) 'lat=${f.latencyMs}ms',
+                      ].join('  '),
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontSize: 10,
+                        color: CyberpunkColors.warning,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 3),
+                  Text(
+                    'len=${f.length}  ${f.tcpFlags ?? ''}  $time',
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 11,
+                      color: CyberpunkColors.textSecondary,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -953,11 +1615,116 @@ class _Badge extends StatelessWidget {
   }
 }
 
+class _LogicalSessionTile extends StatelessWidget {
+  const _LogicalSessionTile({required this.session, required this.onTap});
+
+  final LogicalSessionItem session;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = switch (session.protocol) {
+      'DNS' => CyberpunkColors.secondary,
+      'TCP' => Colors.blueAccent,
+      'UDP' => CyberpunkColors.dual,
+      'ICMP' || 'ICMPv6' => Colors.grey,
+      _ => CyberpunkColors.textSecondary,
+    };
+
+    final timeLabel =
+        '${DateFormat('HH:mm:ss').format(session.startTime)} - ${DateFormat('HH:mm:ss').format(session.endTime)}';
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: CyberpunkColors.surface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: color.withAlpha(110)),
+        ),
+        child: Row(
+          children: [
+            _Badge(label: session.protocol, color: color),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    session.label,
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                      color: CyberpunkColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    session.subtitle,
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 10,
+                      color: CyberpunkColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    'pkts ${session.packetCountUp}/${session.packetCountDown}  bytes ${session.bytesUp}/${session.bytesDown}  events=${session.eventCount}',
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 10,
+                      color: CyberpunkColors.textSecondary,
+                    ),
+                  ),
+                  if ((session.lastState ?? '').isNotEmpty ||
+                      session.lastLatencyMs != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      [
+                        if ((session.lastState ?? '').isNotEmpty)
+                          'state=${session.lastState}',
+                        if (session.lastLatencyMs != null)
+                          'lat=${session.lastLatencyMs}ms',
+                      ].join('  '),
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontSize: 10,
+                        color: CyberpunkColors.warning,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 3),
+                  Text(
+                    timeLabel,
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 10,
+                      color: CyberpunkColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _TrafficStats {
   const _TrafficStats({
     required this.totalEvents,
     required this.dnsPerMinute,
     required this.dnsTimeoutPercent,
+    required this.dnsCount,
+    required this.tcpCount,
+    required this.udpCount,
+    required this.icmpCount,
     required this.topDomains,
     required this.topDestinations,
   });
@@ -965,16 +1732,27 @@ class _TrafficStats {
   final int totalEvents;
   final double dnsPerMinute;
   final double dnsTimeoutPercent;
+  final int dnsCount;
+  final int tcpCount;
+  final int udpCount;
+  final int icmpCount;
   final List<MapEntry<String, int>> topDomains;
   final List<MapEntry<String, int>> topDestinations;
 
-  factory _TrafficStats.from(List<TrafficEventItem> events) {
+  factory _TrafficStats.from(
+    List<TrafficEventItem> events, [
+    Map<String, String> domainByIp = const {},
+  ]) {
     final total = events.length;
     if (events.isEmpty) {
       return const _TrafficStats(
         totalEvents: 0,
         dnsPerMinute: 0,
         dnsTimeoutPercent: 0,
+        dnsCount: 0,
+        tcpCount: 0,
+        udpCount: 0,
+        icmpCount: 0,
         topDomains: [],
         topDestinations: [],
       );
@@ -996,8 +1774,12 @@ class _TrafficStats {
 
     final dstCounts = <String, int>{};
     for (final f in flowEvents) {
-      final key = '${f.dstIp}:${f.dstPort ?? '-'}';
-      dstCounts[key] = (dstCounts[key] ?? 0) + 1;
+      final port = f.dstPort ?? '-';
+      final domain = domainByIp[f.dstIp];
+      final label = domain != null && domain.isNotEmpty
+          ? '$domain:$port'
+          : '${f.dstIp}:$port';
+      dstCounts[label] = (dstCounts[label] ?? 0) + 1;
     }
 
     final firstTs = events.first.timestamp;
@@ -1013,6 +1795,20 @@ class _TrafficStats {
         ? 0.0
         : (dnsTimeouts / dnsEvents.length) * 100.0;
 
+    final tcpCount = flowEvents
+        .where((f) => f.protocol.toUpperCase() == 'TCP')
+        .map((f) => '${f.dstIp}:${f.dstPort ?? '-'}')
+        .toSet()
+        .length;
+    final udpCount = flowEvents
+        .where((f) => f.protocol.toUpperCase() == 'UDP')
+        .map((f) => '${f.dstIp}:${f.dstPort ?? '-'}')
+        .toSet()
+        .length;
+    final icmpCount = flowEvents
+        .where((f) => f.protocol.toUpperCase() == 'ICMP')
+        .length;
+
     List<MapEntry<String, int>> top(Map<String, int> map) {
       final list = map.entries.toList()
         ..sort((a, b) => b.value.compareTo(a.value));
@@ -1023,6 +1819,10 @@ class _TrafficStats {
       totalEvents: total,
       dnsPerMinute: dnsPerMin,
       dnsTimeoutPercent: timeoutPct,
+      dnsCount: dnsEvents.length,
+      tcpCount: tcpCount,
+      udpCount: udpCount,
+      icmpCount: icmpCount,
       topDomains: top(domainCounts),
       topDestinations: top(dstCounts),
     );

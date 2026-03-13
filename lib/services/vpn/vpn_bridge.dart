@@ -27,6 +27,8 @@ enum VpnResultType {
   // Capture mode
   dns,
   flow,
+  tcpSession,
+  diag,
   captureStarted,
   captureStopped,
   captureError,
@@ -123,7 +125,7 @@ class VpnBridge {
   }
 
   // Capture mode
-  static Stream<VpnScanResult> startCapture() {
+  static Stream<VpnScanResult> startCapture({String mode = 'full'}) {
     if (!Platform.isAndroid) return const Stream.empty();
 
     _teardown();
@@ -150,7 +152,9 @@ class VpnBridge {
       },
     );
 
-    _method.invokeMethod<void>('startVpnCapture').catchError((Object e) {
+    _method.invokeMethod<void>('startVpnCapture', {'mode': mode}).catchError((
+      Object e,
+    ) {
       _log.w('[VPN-CAP] startVpnCapture failed: $e');
       controller.close();
     });
@@ -183,6 +187,8 @@ class VpnBridge {
       'done' => VpnResultType.done,
       'dns' => VpnResultType.dns,
       'flow' => VpnResultType.flow,
+      'tcp_session' => VpnResultType.tcpSession,
+      'diag' => VpnResultType.diag,
       'capture_started' => VpnResultType.captureStarted,
       'capture_stopped' => VpnResultType.captureStopped,
       'capture_error' => VpnResultType.captureError,

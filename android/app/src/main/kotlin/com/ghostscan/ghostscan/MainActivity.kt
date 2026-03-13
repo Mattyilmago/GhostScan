@@ -111,8 +111,11 @@ class MainActivity : FlutterActivity() {
 
                         // Starts GhostVpnService in traffic-capture mode.
                         "startVpnCapture" -> {
+                            val args = call.arguments as? Map<*, *>
+                            val mode = args?.get("mode") as? String ?: "dns"
                             startService(Intent(this, GhostVpnService::class.java).apply {
                                 action = GhostVpnService.ACTION_START_CAPTURE
+                                putExtra(GhostVpnService.EXTRA_CAPTURE_MODE, mode)
                             })
                             result.success(null)
                         }

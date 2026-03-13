@@ -707,6 +707,33 @@ Create `lib/domain/usecases/packets/export_pcap_usecase.dart`.
 - Save to app external storage, share via `share_plus`
 - **Why standard pcap format:** Files saved in this format can be opened directly in Wireshark on a PC for deeper analysis. This bridges mobile capture with desktop analysis tools.
 
+#### 4.6 No-Root Only Execution Checklist (Project Default)
+
+Use this checklist if you want GhostScan to be fully usable on a non-rooted Android device.
+
+- [ ] Keep `VpnService` as the primary and default capture path.
+- [ ] Do not block any core Packet Analyzer flow behind root checks.
+- [ ] Add a clear in-app message: "No-root mode active" when capture starts.
+- [ ] Ensure Start/Stop capture works reliably without any `su` command.
+- [ ] Build a dedicated parser in `lib/data/parsers/packet_parser.dart` for packet-level data.
+- [ ] Parse and expose at least: IPs, ports, protocol, packet length, timestamp, payload bytes.
+- [ ] Add `lib/presentation/screens/packet_analyzer/packet_analyzer_screen.dart` as the canonical Phase 4 UI.
+- [ ] Add protocol filters: All, TCP, UDP, DNS, HTTP, ARP, ICMP.
+- [ ] Implement packet detail panel with headers + hex dump + ASCII view.
+- [ ] Add protocol statistics summary in the analyzer screen.
+- [ ] Implement `.pcap` export use case in `lib/domain/usecases/packets/export_pcap_usecase.dart` from no-root captured packets.
+- [ ] Validate generated `.pcap` by opening it in Wireshark (DNS + TCP packets visible).
+- [ ] Keep JSON/CSV export as fallback when packet-level export is unavailable.
+- [ ] Show privacy notice before the VPN permission request.
+- [ ] Keep `4.2 tcpdump Integration (root)` optional and non-blocking for release.
+
+No-root Phase 4 is considered complete when:
+
+- [ ] Capture starts/stops on a non-root phone with stable behavior.
+- [ ] Live packet list is filterable and updates in real time.
+- [ ] Packet detail includes human-readable fields plus hex/ASCII payload view.
+- [ ] Exported `.pcap` opens correctly in Wireshark.
+
 ---
 
 ### Phase 5 — Threat Detection & Security Scanning (Sprint 9–10)
