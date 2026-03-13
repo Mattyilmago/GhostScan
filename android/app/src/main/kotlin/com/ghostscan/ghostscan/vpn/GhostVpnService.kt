@@ -52,7 +52,7 @@ class GhostVpnService : VpnService() {
         const val ACTION_STOP     = "com.ghostscan.vpn.STOP"
         const val EXTRA_SUBNET    = "subnet"
         const val EXTRA_ALIVE_IPS = "alive_ips"
-
+            const val ACTION_START_CAPTURE = "com.ghostscan.vpn.START_CAPTURE"
         private const val DISCOVERY_TIMEOUT_MS = 5_000L
         private const val NETBIOS_PER_IP_MS    = 1_000
         private const val TUN_MTU              = 1_500
@@ -88,6 +88,7 @@ class GhostVpnService : VpnService() {
 
     private var tun: ParcelFileDescriptor? = null
     private val running = AtomicBoolean(false)
+    private val tunOutLock = Any()
 
     // ─────────────────────────────────────────────────────────── lifecycle ──
 
@@ -96,14 +97,17 @@ class GhostVpnService : VpnService() {
             teardown()
             return START_NOT_STICKY
         }
-
-        val subnet   = intent.getStringExtra(EXTRA_SUBNET) ?: autoDetectSubnet()
-        val aliveIps = intent.getStringArrayListExtra(EXTRA_ALIVE_IPS)?.toList()
-                       ?: emptyList()
-
-        Thread({ runScan(subnet, aliveIps) }, "GhostVpnWorker").apply {
-            isDaemon = true
-            start()
+        when (intent.action) {
+            ACTION_START_CAPTURE ->
+                Thread({ runCapture() }, "GhostCaptureWorker").apply { isDaemon = true; start() }
+            else -> { // ACTION_START — discovery mode (default)
+                val subnet   = intent.getStringExtra(EXTRA_SUBNET) ?: autoDetectSubnet()
+                val aliveIps = intent.getStringArrayListExtra(EXTRA_ALIVE_IPS)?.toList()
+                               ?: emptyList()
+                Thread({ runScan(subnet, aliveIps) }, "GhostVpnWorker").apply {
+                    isDaemon = true; start()
+                }
+            }
         }
         return START_NOT_STICKY
     }
@@ -598,6 +602,326 @@ class GhostVpnService : VpnService() {
      * Posts [data] to the Flutter EventChannel on the main thread.
      * Safe to call from any background thread.
      */
+    // ──────────────────────────────────────── capture mode section ──────────
+
+    /**
+     * Capture mode: sets up a TUN interface that routes only DNS server IPs
+     * through the virtual interface.  All other traffic continues to flow
+     * through the real WiFi interface uninterrupted.
+     *
+     * For every UDP/53 packet that enters the TUN the service:
+     *   1. Parses the DNS query (domain + QTYPE).
+     *   2. Forwards it to the real DNS server via a [protect]ed socket.
+     *   3. Parses the response (A / AAAA / CNAME answers).
+     *   4. Writes the response back into the TUN so the app that made the
+     *      query receives its answer as normal.
+     *   5. Emits a structured "dns" event to Flutter.
+     *
+     * TCP/ICMP packets arriving at the TUN (rare when only DNS IPs are routed)
+     * are logged as "flow" events for metadata visibility; they are NOT
+     * forwarded (TCP connections to DNS server IPs are not normal traffic and
+     * will simply time out, which has no practical impact on the user).
+     *
+     * NOTE: This mode intentionally captures only the *phone's own* DNS
+     * queries.  Traffic from other LAN devices is not visible — that would
+     * require root or a dedicated router-level tap.
+     */
+    private fun runCapture() {
+        // Detect the DNS servers configured on the active network.
+        val systemDns = detectSystemDns()
+        val dnsRoutes = buildSet<String> {
+            addAll(systemDns)
+            // Always include well-known public DNS servers.
+            addAll(listOf("8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1",
+                          "9.9.9.9", "9.9.9.10", "208.67.222.222", "208.67.220.220"))
+        }
+
+        val builder = Builder()
+            .setSession("GhostScan Monitor")
+            .setMtu(TUN_MTU)
+            .addAddress("10.99.99.2", 24)
+            .addDnsServer("1.1.1.1")
+        for (dns in dnsRoutes) {
+            try { builder.addRoute(dns, 32) } catch (_: Exception) {}
+        }
+
+        tun = builder.establish() ?: run {
+            emit("capture_error", mapOf("message" to "TUN establish failed"))
+            return
+        }
+        running.set(true)
+        emit("capture_started", emptyMap<String, String>())
+
+        val tunIn  = java.io.FileInputStream(tun!!.fileDescriptor)
+        val tunOut = java.io.FileOutputStream(tun!!.fileDescriptor)
+        val pool   = java.util.concurrent.Executors.newFixedThreadPool(16)
+        val buf    = ByteArray(TUN_MTU)
+
+        try {
+            while (running.get()) {
+                val len = try { tunIn.read(buf) } catch (_: Exception) { break }
+                if (len < 0) break
+                if (len < 20) continue
+                val pkt = buf.copyOf(len)
+                pool.submit { handleCapturePacket(pkt, len, tunOut) }
+            }
+        } finally {
+            pool.shutdownNow()
+            emit("capture_stopped", emptyMap<String, String>())
+            teardown()
+        }
+    }
+
+    private fun handleCapturePacket(pkt: ByteArray, len: Int, tunOut: java.io.FileOutputStream) {
+        if ((pkt[0].toInt() ushr 4 and 0x0F) != 4) return  // IPv4 only for now
+        val ihl   = (pkt[0].toInt() and 0x0F) * 4
+        val proto = pkt[9].toInt() and 0xFF
+        val srcIp = formatCaptureIp(pkt, 12)
+        val dstIp = formatCaptureIp(pkt, 16)
+        when (proto) {
+            17 -> handleCaptureUdp(pkt, len, ihl, srcIp, dstIp, tunOut)
+            6  -> if (ihl + 14 <= len) {
+                val sp = ((pkt[ihl].toInt()     and 0xFF) shl 8) or (pkt[ihl + 1].toInt() and 0xFF)
+                val dp = ((pkt[ihl + 2].toInt() and 0xFF) shl 8) or (pkt[ihl + 3].toInt() and 0xFF)
+                val fl = pkt[ihl + 13].toInt() and 0xFF
+                emit("flow", mapOf(
+                    "proto" to "TCP",
+                    "srcIp" to srcIp, "srcPort" to sp.toString(),
+                    "dstIp" to dstIp, "dstPort" to dp.toString(),
+                    "flags" to buildTcpFlagsStr(fl),
+                    "len"   to len.toString(),
+                    "ts"    to System.currentTimeMillis().toString(),
+                ))
+            }
+            1  -> emit("flow", mapOf(
+                "proto" to "ICMP", "srcIp" to srcIp, "dstIp" to dstIp,
+                "len"   to len.toString(), "ts" to System.currentTimeMillis().toString(),
+            ))
+        }
+    }
+
+    private fun handleCaptureUdp(
+        pkt: ByteArray, len: Int, ihl: Int,
+        srcIp: String, dstIp: String,
+        tunOut: java.io.FileOutputStream,
+    ) {
+        if (ihl + 8 > len) return
+        val sp     = ((pkt[ihl].toInt()     and 0xFF) shl 8) or (pkt[ihl + 1].toInt() and 0xFF)
+        val dp     = ((pkt[ihl + 2].toInt() and 0xFF) shl 8) or (pkt[ihl + 3].toInt() and 0xFF)
+        val payOff = ihl + 8
+        val payLen = len - payOff
+        if (payLen <= 0) return
+        if (dp == 53) {
+            forwardDnsQuery(pkt, payOff, payLen, srcIp, sp, dstIp, tunOut)
+        } else {
+            emit("flow", mapOf(
+                "proto"   to "UDP",
+                "srcIp"   to srcIp, "srcPort" to sp.toString(),
+                "dstIp"   to dstIp, "dstPort" to dp.toString(),
+                "len"     to len.toString(),
+                "ts"      to System.currentTimeMillis().toString(),
+            ))
+        }
+    }
+
+    /**
+     * Forwards a DNS/UDP query to the real [dnsServer] via a [protect]ed socket,
+     * then writes the response back into the TUN so the originating app gets
+     * its reply.  Emits a structured "dns" event regardless of success/failure.
+     */
+    private fun forwardDnsQuery(
+        pkt: ByteArray, payOff: Int, payLen: Int,
+        srcIp: String, srcPort: Int, dnsServer: String,
+        tunOut: java.io.FileOutputStream,
+    ) {
+        val dnsBytes = pkt.copyOfRange(payOff, payOff + payLen)
+        val domain   = captureExtractDnsDomain(dnsBytes) ?: "<unknown>"
+        val qtype    = captureExtractDnsQueryType(dnsBytes)
+        val startMs  = System.currentTimeMillis()
+        try {
+            val sock = java.net.DatagramSocket()
+            protect(sock)
+            sock.soTimeout = 4_000
+            sock.send(java.net.DatagramPacket(
+                dnsBytes, dnsBytes.size,
+                java.net.InetAddress.getByName(dnsServer), 53))
+            val rbuf = ByteArray(4_096)
+            val rpkt = java.net.DatagramPacket(rbuf, rbuf.size)
+            sock.receive(rpkt)
+            sock.close()
+            val resp    = rbuf.copyOf(rpkt.length)
+            val answers = captureExtractDnsAnswers(resp)
+            emit("dns", mapOf(
+                "domain"    to domain,
+                "qtype"     to qtype,
+                "answers"   to answers,
+                "server"    to dnsServer,
+                "latencyMs" to (System.currentTimeMillis() - startMs).toString(),
+                "ts"        to startMs.toString(),
+            ))
+            val responseIpPkt = buildUdpIpPacket(dnsServer, srcIp, 53, srcPort, resp)
+            synchronized(tunOutLock) { tunOut.write(responseIpPkt) }
+        } catch (_: Exception) {
+            emit("dns", mapOf(
+                "domain"    to domain,
+                "qtype"     to qtype,
+                "answers"   to "",
+                "server"    to dnsServer,
+                "latencyMs" to "-1",
+                "ts"        to startMs.toString(),
+            ))
+        }
+    }
+
+    /** Extracts the QNAME from the first DNS question section. */
+    private fun captureExtractDnsDomain(dns: ByteArray): String? {
+        if (dns.size < 13) return null
+        var pos = 12
+        val labels = mutableListOf<String>()
+        while (pos < dns.size) {
+            val len = dns[pos].toInt() and 0xFF
+            if (len == 0) break
+            if (len and 0xC0 == 0xC0) break  // compression pointer in query — bail
+            pos++
+            if (pos + len > dns.size) return null
+            labels.add(String(dns, pos, len, Charsets.UTF_8))
+            pos += len
+        }
+        return labels.ifEmpty { return null }.joinToString(".")
+    }
+
+    /** Returns the QTYPE string for the first DNS question. */
+    private fun captureExtractDnsQueryType(dns: ByteArray): String {
+        var pos = 12
+        while (pos < dns.size) {
+            val len = dns[pos].toInt() and 0xFF
+            if (len == 0) { pos++; break }
+            if (len and 0xC0 == 0xC0) { pos += 2; break }
+            pos += len + 1
+        }
+        if (pos + 2 > dns.size) return "?"
+        return when (((dns[pos].toInt() and 0xFF) shl 8) or (dns[pos + 1].toInt() and 0xFF)) {
+            1   -> "A"; 28  -> "AAAA"; 5   -> "CNAME"; 15  -> "MX"
+            16  -> "TXT"; 2 -> "NS"; 12 -> "PTR"; 33 -> "SRV"; 255 -> "ANY"
+            else -> "?"
+        }
+    }
+
+    /**
+     * Extracts A / AAAA / CNAME records from a DNS response.
+     * Returns them as a comma-separated string (e.g. "1.2.3.4,→alias.example.com").
+     */
+    private fun captureExtractDnsAnswers(dns: ByteArray): String {
+        if (dns.size < 12) return ""
+        val qdCount = ((dns[4].toInt() and 0xFF) shl 8) or (dns[5].toInt() and 0xFF)
+        val anCount = ((dns[6].toInt() and 0xFF) shl 8) or (dns[7].toInt() and 0xFF)
+        if (anCount == 0) return ""
+
+        var pos = 12
+        // Skip question section.
+        repeat(qdCount) {
+            val (_, end) = readDnsName(dns, dns.size, pos)
+            pos = end + 4  // QTYPE(2) + QCLASS(2)
+        }
+        val results = mutableListOf<String>()
+        repeat(anCount) {
+            if (pos >= dns.size) return@repeat
+            val (_, nameEnd) = readDnsName(dns, dns.size, pos)
+            pos = nameEnd
+            if (pos + 10 > dns.size) return@repeat
+            val rtype = ((dns[pos].toInt() and 0xFF) shl 8) or (dns[pos + 1].toInt() and 0xFF)
+            pos += 8  // type(2)+class(2)+ttl(4)
+            val rdlen = ((dns[pos].toInt() and 0xFF) shl 8) or (dns[pos + 1].toInt() and 0xFF)
+            pos += 2
+            if (pos + rdlen > dns.size) { pos += rdlen; return@repeat }
+            when (rtype) {
+                1  -> if (rdlen == 4) results.add(
+                    "${dns[pos].toInt() and 0xFF}.${dns[pos+1].toInt() and 0xFF}" +
+                    ".${dns[pos+2].toInt() and 0xFF}.${dns[pos+3].toInt() and 0xFF}")
+                28 -> if (rdlen == 16) results.add(
+                    (0 until 8).joinToString(":") {
+                        String.format("%x",
+                            ((dns[pos + it * 2].toInt() and 0xFF) shl 8) or
+                            (dns[pos + it * 2 + 1].toInt() and 0xFF))
+                    })
+                5  -> { val (cn, _) = readDnsName(dns, dns.size, pos); results.add("→$cn") }
+            }
+            pos += rdlen
+        }
+        return results.joinToString(",")
+    }
+
+    /**
+     * Builds a raw IPv4/UDP packet for writing back into the TUN file descriptor.
+     * The IP checksum is computed; the UDP checksum is left at zero (optional in IPv4).
+     */
+    private fun buildUdpIpPacket(
+        srcIpStr: String, dstIpStr: String,
+        srcPort: Int, dstPort: Int,
+        payload: ByteArray,
+    ): ByteArray {
+        val srcIp  = java.net.InetAddress.getByName(srcIpStr).address
+        val dstIp  = java.net.InetAddress.getByName(dstIpStr).address
+        val udpLen = 8 + payload.size
+        val ipLen  = 20 + udpLen
+        val p      = ByteArray(ipLen)
+        // IPv4 header (20 bytes)
+        p[0]  = 0x45.toByte()                              // Version=4, IHL=5
+        p[2]  = (ipLen ushr 8).toByte(); p[3] = ipLen.toByte()
+        p[8]  = 64; p[9] = 17                              // TTL=64, Protocol=UDP
+        System.arraycopy(srcIp, 0, p, 12, 4)
+        System.arraycopy(dstIp, 0, p, 16, 4)
+        val ipChk = ipv4Checksum(p, 0, 20)
+        p[10] = (ipChk ushr 8).toByte(); p[11] = ipChk.toByte()
+        // UDP header (8 bytes)
+        p[20] = (srcPort ushr 8).toByte(); p[21] = srcPort.toByte()
+        p[22] = (dstPort ushr 8).toByte(); p[23] = dstPort.toByte()
+        p[24] = (udpLen ushr 8).toByte(); p[25] = udpLen.toByte()
+        // p[26], p[27] = UDP checksum = 0x0000 (valid, optional for IPv4)
+        System.arraycopy(payload, 0, p, 28, payload.size)
+        return p
+    }
+
+    private fun ipv4Checksum(data: ByteArray, offset: Int, length: Int): Int {
+        var sum = 0L
+        var i   = offset
+        while (i < offset + length - 1) {
+            sum += ((data[i].toInt() and 0xFF).toLong() shl 8) or
+                   (data[i + 1].toInt() and 0xFF).toLong()
+            i += 2
+        }
+        if (length % 2 != 0)
+            sum += (data[offset + length - 1].toInt() and 0xFF).toLong() shl 8
+        while (sum ushr 16 != 0L) sum = (sum and 0xFFFF) + (sum ushr 16)
+        return sum.inv().toInt() and 0xFFFF
+    }
+
+    private fun formatCaptureIp(data: ByteArray, offset: Int): String =
+        "${data[offset].toInt() and 0xFF}.${data[offset+1].toInt() and 0xFF}" +
+        ".${data[offset+2].toInt() and 0xFF}.${data[offset+3].toInt() and 0xFF}"
+
+    private fun buildTcpFlagsStr(flags: Int) = buildString {
+        if (flags and 0x02 != 0) append("SYN ")
+        if (flags and 0x10 != 0) append("ACK ")
+        if (flags and 0x01 != 0) append("FIN ")
+        if (flags and 0x04 != 0) append("RST ")
+        if (flags and 0x08 != 0) append("PSH ")
+    }.trim().ifEmpty { "0x${flags.toString(16)}" }
+
+    /** Returns IPv4 DNS server addresses for the currently active network. */
+    private fun detectSystemDns(): List<String> {
+        val result = mutableListOf<String>()
+        try {
+            val cm    = getSystemService(android.net.ConnectivityManager::class.java)
+            val props = cm.getLinkProperties(cm.activeNetwork ?: return result) ?: return result
+            props.dnsServers.filterIsInstance<java.net.Inet4Address>().forEach {
+                it.hostAddress?.let { ip -> result.add(ip) }
+            }
+        } catch (_: Exception) {}
+        return result
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
     private fun emit(type: String, data: Any) {
         val sink    = eventSink ?: return
         val payload = mapOf("type" to type, "data" to data)

@@ -4,61 +4,43 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:logger/logger.dart';
 
-/// Type of result emitted by [VpnBridge.startScan].
+/// Type of result emitted by [VpnBridge.startScan] and [VpnBridge.startCapture].
 enum VpnResultType {
-  /// ARP table entries from the Kotlin service context (IP → MAC).
-  /// Only populated on OEM builds with looser SELinux policies.
+  /// ARP table entries from the Kotlin service context (IP -> MAC).
   arp,
 
-  /// SSDP/UPnP M-SEARCH replies (IP → SERVER header string).
-  /// Reliably populated for routers, Windows PCs and UPnP smart devices.
+  /// SSDP/UPnP M-SEARCH replies (IP -> SERVER header string).
   ssdp,
 
-  /// NetBIOS Node Status replies (IP → "PCNAME (WORKGROUP)").
-  /// Populated for Windows PCs and Samba-enabled Linux/NAS devices.
+  /// NetBIOS Node Status replies (IP -> "PCNAME (WORKGROUP)").
   netbios,
 
-  /// mDNS/DNS-SD replies (IP → "DeviceName [service]").
-  /// Populated for iPhones, Android TV, Chromecast, Mac, smart speakers.
+  /// mDNS/DNS-SD replies (IP -> "DeviceName [service]").
   mdns,
 
-  /// Scan finished normally.
+  /// Discovery scan finished normally.
   done,
 
-  /// An error occurred (see [VpnScanResult.errorMessage]).
+  /// A generic error occurred (legacy/discovery path).
   error,
+
+  // Capture mode
+  dns,
+  flow,
+  captureStarted,
+  captureStopped,
+  captureError,
 }
 
-/// A single result item streamed by [VpnBridge.startScan].
+/// A single result item streamed by [VpnBridge].
 class VpnScanResult {
   const VpnScanResult(this.type, this.data, {this.errorMessage});
 
   final VpnResultType type;
-
-  /// IP → value map:
-  ///   - [VpnResultType.arp]  → IP : MAC address
-  ///   - [VpnResultType.ssdp] → IP : SERVER string (e.g. "MiniUPnPd/2.1")
   final Map<String, String> data;
-
   final String? errorMessage;
 }
 
-/// Dart bridge to [GhostVpnService].
-///
-/// Usage:
-/// ```dart
-/// final granted = await VpnBridge.requestPermission();
-/// if (!granted) return;
-///
-/// final sub = VpnBridge.startScan(subnet: '192.168.1.0').listen((result) {
-///   switch (result.type) {
-///     case VpnResultType.ssdp: print(result.data); break;
-///     case VpnResultType.done: print('finished'); break;
-///     default: break;
-///   }
-/// });
-/// // Cancel sub when no longer needed.
-/// ```
 class VpnBridge {
   VpnBridge._();
 
@@ -70,10 +52,7 @@ class VpnBridge {
   static StreamController<VpnScanResult>? _controller;
   static StreamSubscription<dynamic>? _rawSub;
 
-  // ─────────────────────────────────────────────── permission ─────────────
-
-  /// Returns `true` if the VPN permission has already been granted and no
-  /// system dialog needs to be shown.
+  // Permission
   static Future<bool> hasPermission() async {
     if (!Platform.isAndroid) return false;
     try {
@@ -83,8 +62,6 @@ class VpnBridge {
     }
   }
 
-  /// Shows the Android "Connection request" system dialog.
-  /// Returns `true` when the user taps **OK**, `false` if denied or cancelled.
   static Future<bool> requestPermission() async {
     if (!Platform.isAndroid) return false;
     try {
@@ -94,15 +71,7 @@ class VpnBridge {
     }
   }
 
-  // ─────────────────────────────────────────────── scan ───────────────────
-
-  /// Starts [GhostVpnService] and returns a broadcast stream of scan results.
-  ///
-  /// The stream closes automatically when the service finishes (after ~5 s)
-  /// or when [stop] is called.
-  ///
-  /// [subnet] — the /24 network base address, e.g. "192.168.1.0".
-  /// [aliveIps] — optional list to constrain SSDP filtering.
+  // Discovery mode
   static Stream<VpnScanResult> startScan({
     required String subnet,
     List<String> aliveIps = const [],
@@ -110,7 +79,6 @@ class VpnBridge {
     if (!Platform.isAndroid) return const Stream.empty();
 
     _teardown();
-
     final controller = StreamController<VpnScanResult>.broadcast(
       onCancel: _teardown,
     );
@@ -120,7 +88,7 @@ class VpnBridge {
       (event) {
         if (event is! Map) return;
         final result = _parse(event);
-        _log.d('[VPN] ${result.type} → ${result.data}');
+        _log.d('[VPN] ${result.type} -> ${result.data}');
         controller.add(result);
         if (result.type == VpnResultType.done ||
             result.type == VpnResultType.error) {
@@ -146,7 +114,6 @@ class VpnBridge {
     return controller.stream;
   }
 
-  /// Stops the VPN service and frees resources.
   static Future<void> stop() async {
     if (!Platform.isAndroid) return;
     try {
@@ -155,8 +122,51 @@ class VpnBridge {
     _teardown();
   }
 
-  // ─────────────────────────────────────────────── internals ──────────────
+  // Capture mode
+  static Stream<VpnScanResult> startCapture() {
+    if (!Platform.isAndroid) return const Stream.empty();
 
+    _teardown();
+    final controller = StreamController<VpnScanResult>.broadcast(
+      onCancel: _teardown,
+    );
+    _controller = controller;
+
+    _rawSub = _events.receiveBroadcastStream().listen(
+      (event) {
+        if (event is! Map) return;
+        final result = _parse(event);
+        _log.d('[VPN-CAP] ${result.type} -> ${result.data}');
+        controller.add(result);
+        if (result.type == VpnResultType.captureStopped ||
+            result.type == VpnResultType.captureError ||
+            result.type == VpnResultType.error) {
+          controller.close();
+        }
+      },
+      onError: (Object e) {
+        _log.w('[VPN-CAP] stream error: $e');
+        controller.close();
+      },
+    );
+
+    _method.invokeMethod<void>('startVpnCapture').catchError((Object e) {
+      _log.w('[VPN-CAP] startVpnCapture failed: $e');
+      controller.close();
+    });
+
+    return controller.stream;
+  }
+
+  static Future<void> stopCapture() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _method.invokeMethod<void>('stopVpnCapture');
+    } catch (_) {}
+    _teardown();
+  }
+
+  // Internals
   static void _teardown() {
     _rawSub?.cancel();
     _rawSub = null;
@@ -171,6 +181,11 @@ class VpnBridge {
       'netbios' => VpnResultType.netbios,
       'mdns' => VpnResultType.mdns,
       'done' => VpnResultType.done,
+      'dns' => VpnResultType.dns,
+      'flow' => VpnResultType.flow,
+      'capture_started' => VpnResultType.captureStarted,
+      'capture_stopped' => VpnResultType.captureStopped,
+      'capture_error' => VpnResultType.captureError,
       _ => VpnResultType.error,
     };
 
@@ -179,7 +194,8 @@ class VpnBridge {
         ? raw.map((k, v) => MapEntry(k.toString(), v.toString()))
         : <String, String>{};
 
-    final error = (type == VpnResultType.error)
+    final error =
+        (type == VpnResultType.error || type == VpnResultType.captureError)
         ? (data['message'] ?? 'unknown error')
         : null;
 

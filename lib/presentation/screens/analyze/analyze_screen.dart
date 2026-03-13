@@ -36,10 +36,11 @@ class AnalyzeScreen extends StatelessWidget {
   static final _tools = [
     _ToolInfo(
       icon: Icons.network_check,
-      title: 'Packet Sniffer',
-      subtitle: 'Capture live traffic · Protocol filter · Export .pcap',
+      title: 'Traffic Device Monitor',
+      subtitle: 'Monitor del traffico del telefono in tempo reale',
       color: CyberpunkColors.primary,
-      badge: 'Phase 4',
+      badge: 'Ready',
+      route: '/analyze/traffic-device-monitor',
     ),
     _ToolInfo(
       icon: Icons.http,

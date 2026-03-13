@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../domain/entities/device.dart';
 import '../../presentation/screens/analyze/analyze_screen.dart';
+import '../../presentation/screens/analyze/traffic_device_monitor_screen.dart';
 import '../../presentation/screens/analyze/wifi_analyzer_screen.dart';
 import '../../presentation/screens/dashboard/dashboard_screen.dart';
 import '../../presentation/screens/main_scaffold.dart';
@@ -85,6 +86,11 @@ final routerProvider = Provider<GoRouter>((ref) {
                 path: '/analyze',
                 builder: (context, state) => const AnalyzeScreen(),
                 routes: [
+                  GoRoute(
+                    path: 'traffic-device-monitor',
+                    builder: (context, state) =>
+                        const TrafficDeviceMonitorScreen(),
+                  ),
                   GoRoute(
                     path: 'wifi',
                     builder: (context, state) => const WifiAnalyzerScreen(),

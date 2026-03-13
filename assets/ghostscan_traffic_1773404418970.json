@@ -1,0 +1,266 @@
+[
+  {
+    "kind": "flow",
+    "timestamp": "2026-03-13T13:19:07.611",
+    "protocol": "TCP",
+    "srcIp": "10.99.99.2",
+    "srcPort": 42704,
+    "dstIp": "1.1.1.1",
+    "dstPort": 853,
+    "tcpFlags": "SYN",
+    "length": 64
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:07.594",
+    "domain": "spoc.avast.com",
+    "queryType": "A",
+    "answers": [
+      "→avast-spoc.trafficmanager.net",
+      "→muw1-ncs-spocpush-prod-pip-blue-stack-std.westus.cloudapp.azure.com",
+      "20.47.110.73"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 48,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:07.839",
+    "domain": "mtalk.google.com",
+    "queryType": "A",
+    "answers": [
+      "→mobile-gtalk.l.google.com",
+      "142.250.110.188"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 25,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:08.057",
+    "domain": "people-pa.googleapis.com",
+    "queryType": "A",
+    "answers": [
+      "172.217.168.138",
+      "142.251.140.106",
+      "142.251.209.42",
+      "172.217.169.234",
+      "172.217.23.170",
+      "142.250.181.170",
+      "142.251.141.234",
+      "172.217.23.74"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 18,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:08.112",
+    "domain": "g.whatsapp.net",
+    "queryType": "A",
+    "answers": [
+      "→chat.cdn.whatsapp.net",
+      "31.13.86.49"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 13,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:08.365",
+    "domain": "android.apis.google.com",
+    "queryType": "A",
+    "answers": [
+      "→clients.l.google.com",
+      "142.250.181.174"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 24,
+    "isError": false
+  },
+  {
+    "kind": "flow",
+    "timestamp": "2026-03-13T13:19:08.599",
+    "protocol": "TCP",
+    "srcIp": "10.99.99.2",
+    "srcPort": 42704,
+    "dstIp": "1.1.1.1",
+    "dstPort": 853,
+    "tcpFlags": "SYN",
+    "length": 60
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:09.454",
+    "domain": "z-m-gateway.facebook.com",
+    "queryType": "A",
+    "answers": [
+      "→dgw-mini.c10r.facebook.com",
+      "31.13.86.40"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 12,
+    "isError": false
+  },
+  {
+    "kind": "flow",
+    "timestamp": "2026-03-13T13:19:10.615",
+    "protocol": "TCP",
+    "srcIp": "10.99.99.2",
+    "srcPort": 42704,
+    "dstIp": "1.1.1.1",
+    "dstPort": 853,
+    "tcpFlags": "SYN",
+    "length": 60
+  },
+  {
+    "kind": "flow",
+    "timestamp": "2026-03-13T13:19:14.647",
+    "protocol": "TCP",
+    "srcIp": "10.99.99.2",
+    "srcPort": 42704,
+    "dstIp": "1.1.1.1",
+    "dstPort": 853,
+    "tcpFlags": "SYN",
+    "length": 60
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:15.976",
+    "domain": "play.googleapis.com",
+    "queryType": "A",
+    "answers": [
+      "216.239.36.223",
+      "216.239.32.223",
+      "216.239.38.223",
+      "216.239.34.223"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 23,
+    "isError": false
+  },
+  {
+    "kind": "flow",
+    "timestamp": "2026-03-13T13:19:22.839",
+    "protocol": "TCP",
+    "srcIp": "10.99.99.2",
+    "srcPort": 42704,
+    "dstIp": "1.1.1.1",
+    "dstPort": 853,
+    "tcpFlags": "SYN",
+    "length": 60
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:39.960",
+    "domain": "mail.google.com",
+    "queryType": "A",
+    "answers": [
+      "172.217.169.229"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 25,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:43.312",
+    "domain": "i-fallback.instagram.com",
+    "queryType": "A",
+    "answers": [
+      "→star.fallback.c10r.instagram.com",
+      "157.240.231.63"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 19,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:43.310",
+    "domain": "i.instagram.com",
+    "queryType": "A",
+    "answers": [
+      "→instagram.c10r.instagram.com",
+      "157.240.203.63"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 23,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:43.312",
+    "domain": "graph.facebook.com",
+    "queryType": "A",
+    "answers": [
+      "→star.c10r.facebook.com",
+      "31.13.86.8"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 29,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:43.324",
+    "domain": "graph-fallback.facebook.com",
+    "queryType": "A",
+    "answers": [
+      "→star.fallback.c10r.facebook.com",
+      "157.240.231.15"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 18,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:43.342",
+    "domain": "graph-fallback.instagram.com",
+    "queryType": "A",
+    "answers": [
+      "→star.fallback.c10r.instagram.com",
+      "157.240.231.63"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 21,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:43.340",
+    "domain": "graph.instagram.com",
+    "queryType": "A",
+    "answers": [
+      "→instagram.c10r.instagram.com",
+      "31.13.86.52"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 23,
+    "isError": false
+  },
+  {
+    "kind": "dns",
+    "timestamp": "2026-03-13T13:19:57.125",
+    "domain": "www.google.com",
+    "queryType": "A",
+    "answers": [
+      "142.251.156.119",
+      "142.251.154.119",
+      "142.251.157.119",
+      "142.251.152.119",
+      "142.251.153.119",
+      "142.251.155.119",
+      "142.251.151.119",
+      "142.251.150.119"
+    ],
+    "dnsServer": "1.1.1.1",
+    "latencyMs": 23,
+    "isError": false
+  }
+]

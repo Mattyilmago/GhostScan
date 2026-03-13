@@ -109,7 +109,23 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
 
-                    else -> result.notImplemented()
+                        // Starts GhostVpnService in traffic-capture mode.
+                        "startVpnCapture" -> {
+                            startService(Intent(this, GhostVpnService::class.java).apply {
+                                action = GhostVpnService.ACTION_START_CAPTURE
+                            })
+                            result.success(null)
+                        }
+
+                        // Stops the capture-mode VPN service (reuses the same STOP action).
+                        "stopVpnCapture" -> {
+                            startService(Intent(this, GhostVpnService::class.java).apply {
+                                action = GhostVpnService.ACTION_STOP
+                            })
+                            result.success(null)
+                        }
+
+                        else -> result.notImplemented()
                 }
             }
 
