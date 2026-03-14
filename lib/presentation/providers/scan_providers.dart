@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/local/oui_repository.dart';
 import '../../data/repositories/device_repository_impl.dart';
 import '../../domain/usecases/scan/scan_lan_usecase.dart';
-import '../../services/root/root_service.dart';
 import '../viewmodels/scan_viewmodel.dart';
 
 /// Builds a [ScanLanUseCase] with a specific [vpnReady] value.
@@ -13,7 +12,6 @@ ScanLanUseCase _buildUseCase(Ref ref, {required bool vpnReady}) =>
     ScanLanUseCase(
       ouiRepository: ref.read(ouiRepositoryProvider),
       deviceRepository: ref.read(deviceRepositoryProvider),
-      suPath: ref.read(suPathProvider).valueOrNull,
       vpnReady: vpnReady,
     );
 

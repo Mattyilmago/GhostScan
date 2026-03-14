@@ -4,7 +4,6 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../../core/theme/cyberpunk_theme.dart';
-import '../../../services/root/root_service.dart';
 import '../../providers/dashboard_providers.dart';
 
 class DashboardScreen extends ConsumerWidget {
@@ -12,7 +11,6 @@ class DashboardScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isRooted = ref.watch(isRootedProvider);
     final deviceCount = ref.watch(deviceCountProvider);
     final portCount = ref.watch(portCountProvider);
     final alertCount = ref.watch(alertCountProvider);
@@ -85,7 +83,7 @@ class DashboardScreen extends ConsumerWidget {
               ),
             ),
 
-            // ── Root mode banner ───────────────────────────────────────
+            // ── Status banner placeholder ──────────────────────────────
             const SliverToBoxAdapter(child: SizedBox.shrink()),
 
             // ── Stats row ──────────────────────────────────────────────
@@ -233,59 +231,6 @@ class DashboardScreen extends ConsumerWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-// ── Root banner ───────────────────────────────────────────────────────────────
-
-class _RootBanner extends StatelessWidget {
-  final bool isRooted;
-  const _RootBanner({required this.isRooted});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          color: isRooted
-              ? CyberpunkColors.primary.withAlpha(20)
-              : CyberpunkColors.warning.withAlpha(20),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: isRooted
-                ? CyberpunkColors.primary.withAlpha(80)
-                : CyberpunkColors.warning.withAlpha(80),
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              isRooted ? Icons.lock_open : Icons.lock_outline,
-              size: 14,
-              color: isRooted
-                  ? CyberpunkColors.primary
-                  : CyberpunkColors.warning,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                isRooted
-                    ? 'Root mode active — full features enabled'
-                    : 'Standard mode — some features limited',
-                style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: isRooted
-                      ? CyberpunkColors.primary
-                      : CyberpunkColors.warning,
-                  letterSpacing: 0.3,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ).animate().fadeIn().slideX(begin: -0.05),
     );
   }
 }

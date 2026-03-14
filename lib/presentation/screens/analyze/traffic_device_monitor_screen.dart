@@ -263,6 +263,10 @@ class TrafficDeviceMonitorState {
     this.diagQueueSize = 0,
     this.diagFlowDropped = 0,
     this.diagActiveRelays = 0,
+    this.diagSessionId = 0,
+    this.diagMode = 'idle',
+    this.diagVpnRunning = false,
+    this.diagTunActive = false,
   });
 
   final bool isStarting;
@@ -276,6 +280,10 @@ class TrafficDeviceMonitorState {
   final int diagQueueSize;
   final int diagFlowDropped;
   final int diagActiveRelays;
+  final int diagSessionId;
+  final String diagMode;
+  final bool diagVpnRunning;
+  final bool diagTunActive;
 
   TrafficDeviceMonitorState copyWith({
     bool? isStarting,
@@ -290,6 +298,10 @@ class TrafficDeviceMonitorState {
     int? diagQueueSize,
     int? diagFlowDropped,
     int? diagActiveRelays,
+    int? diagSessionId,
+    String? diagMode,
+    bool? diagVpnRunning,
+    bool? diagTunActive,
   }) {
     return TrafficDeviceMonitorState(
       isStarting: isStarting ?? this.isStarting,
@@ -303,6 +315,10 @@ class TrafficDeviceMonitorState {
       diagQueueSize: diagQueueSize ?? this.diagQueueSize,
       diagFlowDropped: diagFlowDropped ?? this.diagFlowDropped,
       diagActiveRelays: diagActiveRelays ?? this.diagActiveRelays,
+      diagSessionId: diagSessionId ?? this.diagSessionId,
+      diagMode: diagMode ?? this.diagMode,
+      diagVpnRunning: diagVpnRunning ?? this.diagVpnRunning,
+      diagTunActive: diagTunActive ?? this.diagTunActive,
     );
   }
 }
@@ -338,6 +354,11 @@ class TrafficDeviceMonitorNotifier
         return;
       }
     }
+
+    // Avoid overlap with LAN-scan discovery mode that uses the same
+    // GhostVpnService instance/state.
+    await VpnBridge.stop();
+    await Future.delayed(const Duration(milliseconds: 180));
 
     await _sub?.cancel();
     _sub = VpnBridge.startCapture(mode: 'full').listen(
@@ -591,6 +612,10 @@ class TrafficDeviceMonitorNotifier
           diagFlowDropped: int.tryParse(result.data['flowDropped'] ?? '0') ?? 0,
           diagActiveRelays:
               int.tryParse(result.data['activeRelays'] ?? '0') ?? 0,
+          diagSessionId: int.tryParse(result.data['sessionId'] ?? '0') ?? 0,
+          diagMode: result.data['mode'] ?? 'unknown',
+          diagVpnRunning: (result.data['running'] ?? 'false') == 'true',
+          diagTunActive: (result.data['tunActive'] ?? 'false') == 'true',
         );
       default:
         // Ignore discovery-only event types in this screen.
@@ -692,6 +717,10 @@ class _TrafficDeviceMonitorScreenState
                   diagQueueSize: state.diagQueueSize,
                   diagFlowDropped: state.diagFlowDropped,
                   diagActiveRelays: state.diagActiveRelays,
+                  diagSessionId: state.diagSessionId,
+                  diagMode: state.diagMode,
+                  diagVpnRunning: state.diagVpnRunning,
+                  diagTunActive: state.diagTunActive,
                   onStartStop: () {
                     if (state.isRunning) {
                       notifier.stop();
@@ -986,6 +1015,10 @@ class _HeaderCard extends StatelessWidget {
     required this.diagQueueSize,
     required this.diagFlowDropped,
     required this.diagActiveRelays,
+    required this.diagSessionId,
+    required this.diagMode,
+    required this.diagVpnRunning,
+    required this.diagTunActive,
     required this.onStartStop,
     required this.onPauseResume,
     required this.onClear,
@@ -999,6 +1032,10 @@ class _HeaderCard extends StatelessWidget {
   final int diagQueueSize;
   final int diagFlowDropped;
   final int diagActiveRelays;
+  final int diagSessionId;
+  final String diagMode;
+  final bool diagVpnRunning;
+  final bool diagTunActive;
   final VoidCallback onStartStop;
   final VoidCallback onPauseResume;
   final VoidCallback onClear;
@@ -1042,6 +1079,42 @@ class _HeaderCard extends StatelessWidget {
               spacing: 12,
               runSpacing: 6,
               children: [
+                Text(
+                  'diag.session=$diagSessionId',
+                  style: const TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    fontSize: 11,
+                    color: CyberpunkColors.textSecondary,
+                  ),
+                ),
+                Text(
+                  'diag.mode=$diagMode',
+                  style: const TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    fontSize: 11,
+                    color: CyberpunkColors.textSecondary,
+                  ),
+                ),
+                Text(
+                  'diag.vpn=${diagVpnRunning ? 'on' : 'off'}',
+                  style: TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    fontSize: 11,
+                    color: diagVpnRunning
+                        ? CyberpunkColors.secondary
+                        : CyberpunkColors.warning,
+                  ),
+                ),
+                Text(
+                  'diag.tun=${diagTunActive ? 'up' : 'down'}',
+                  style: TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    fontSize: 11,
+                    color: diagTunActive
+                        ? CyberpunkColors.secondary
+                        : CyberpunkColors.warning,
+                  ),
+                ),
                 Text(
                   'diag.queue=$diagQueueSize',
                   style: const TextStyle(

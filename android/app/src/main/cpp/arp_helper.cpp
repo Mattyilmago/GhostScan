@@ -8,7 +8,7 @@
 //     Android 12+). Works on some OEM builds (Xiaomi, older Samsung).
 //
 // On strictly hardened devices this always returns an empty map.
-// The only reliable path on those devices is root (su -c cat /proc/net/arp).
+// This helper is best-effort and may legitimately return an empty map.
 //
 // Called from Kotlin via: queryArpNative(iface: String, ips: Array<String>)
 // Returns: HashMap<String, String>  (IP → MAC, e.g. "192.168.1.1" → "aa:bb:cc:dd:ee:ff")

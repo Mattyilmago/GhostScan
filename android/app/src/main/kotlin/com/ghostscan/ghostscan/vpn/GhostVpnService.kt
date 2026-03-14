@@ -1,9 +1,11 @@
 package com.ghostscan.ghostscan.vpn
 
 import android.content.Intent
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.net.VpnService
+import android.net.wifi.WifiManager
 import android.os.ParcelFileDescriptor
 import io.flutter.plugin.common.EventChannel
 import java.net.DatagramPacket
@@ -76,6 +78,8 @@ class GhostVpnService : VpnService() {
 
         private val MDNS_SERVICES = listOf(
             "_googlecast._tcp.local",       // Chromecast / Google Home
+            "_adb._tcp.local",              // Android Debug Bridge (legacy)
+            "_adb-tls-connect._tcp.local",  // Android wireless debugging
             "_airplay._tcp.local",          // Apple AirPlay (iPhone, iPad, Mac, Apple TV)
             "_raop._tcp.local",             // AirPlay audio (AirPort Express, older Apple)
             "_companion-link._tcp.local",   // watchOS / iOS companion link
@@ -105,6 +109,9 @@ class GhostVpnService : VpnService() {
 
     private var tun: ParcelFileDescriptor? = null
     private val running = AtomicBoolean(false)
+    private val sessionCounter = AtomicLong(0)
+    @Volatile private var activeSessionId: Long = 0L
+    @Volatile private var activeMode: String = "idle"
     private val tunOutLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val eventQueue = ConcurrentLinkedQueue<Map<String, Any>>()
@@ -157,19 +164,22 @@ class GhostVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP || intent == null) {
             emit("capture_stopped", emptyMap<String, String>())
-            teardown()
+            teardown(activeSessionId, force = true)
             return START_NOT_STICKY
         }
         when (intent.action) {
-            ACTION_START_CAPTURE ->
+            ACTION_START_CAPTURE -> {
+                val sessionId = beginNewSession("capture")
                 Thread({
-                    runCapture()
+                    runCapture(sessionId)
                 }, "GhostCaptureWorker").apply { isDaemon = true; start() }
+            }
             else -> { // ACTION_START — discovery mode (default)
+                val sessionId = beginNewSession("discovery")
                 val subnet   = intent.getStringExtra(EXTRA_SUBNET) ?: autoDetectSubnet()
                 val aliveIps = intent.getStringArrayListExtra(EXTRA_ALIVE_IPS)?.toList()
                                ?: emptyList()
-                Thread({ runScan(subnet, aliveIps) }, "GhostVpnWorker").apply {
+                Thread({ runScan(subnet, aliveIps, sessionId) }, "GhostVpnWorker").apply {
                     isDaemon = true; start()
                 }
             }
@@ -178,14 +188,15 @@ class GhostVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        teardown()
+        teardown(activeSessionId, force = true)
         super.onDestroy()
     }
 
     // ─────────────────────────────────────────────────────────── scan flow ──
 
-    private fun runScan(subnet: String, aliveIps: List<String>) {
+    private fun runScan(subnet: String, aliveIps: List<String>, sessionId: Long) {
         try {
+            if (!isSessionActive(sessionId)) return
             // ── 1. Establish minimal TUN ──────────────────────────────────
             // Routes only the dummy 10.99.99.0/30 block through TUN so that
             // no real LAN traffic is intercepted.  The primary purpose at
@@ -199,14 +210,17 @@ class GhostVpnService : VpnService() {
                 .establish()
 
             if (tun == null) {
-                emit("error", mapOf("message" to "TUN establish failed"))
+                if (isSessionActive(sessionId)) {
+                    emit("error", mapOf("message" to "TUN establish failed"))
+                }
                 return
             }
+            if (!isSessionActive(sessionId)) return
             running.set(true)
 
             // ── 2. ARP table read (best-effort) ───────────────────────────
             val arpMacs = readArpFromServiceContext(aliveIps)
-            if (arpMacs.isNotEmpty()) {
+            if (isSessionActive(sessionId) && arpMacs.isNotEmpty()) {
                 emit("arp", arpMacs)
             }
 
@@ -224,15 +238,25 @@ class GhostVpnService : VpnService() {
             val netbiosResults = safeGet(netbiosF, emptyMap<String, String>())
             val mdnsResults    = safeGet(mdnsF,    emptyMap<String, String>())
 
-            if (ssdpResults.isNotEmpty())    emit("ssdp",    ssdpResults)
-            if (netbiosResults.isNotEmpty()) emit("netbios", netbiosResults)
-            if (mdnsResults.isNotEmpty())    emit("mdns",    mdnsResults)
+            if (isSessionActive(sessionId) && ssdpResults.isNotEmpty()) {
+                emit("ssdp", ssdpResults)
+            }
+            if (isSessionActive(sessionId) && netbiosResults.isNotEmpty()) {
+                emit("netbios", netbiosResults)
+            }
+            if (isSessionActive(sessionId) && mdnsResults.isNotEmpty()) {
+                emit("mdns", mdnsResults)
+            }
 
         } catch (e: Exception) {
-            emit("error", mapOf("message" to (e.message ?: "unknown error")))
+            if (isSessionActive(sessionId)) {
+                emit("error", mapOf("message" to (e.message ?: "unknown error")))
+            }
         } finally {
-            emit("done", emptyMap<String, String>())
-            teardown()
+            if (isSessionActive(sessionId)) {
+                emit("done", emptyMap<String, String>())
+            }
+            teardown(sessionId)
         }
     }
 
@@ -343,18 +367,18 @@ class GhostVpnService : VpnService() {
         targetIps.forEach { ip ->
             pool.submit {
                 try {
-                    val sock = DatagramSocket()
-                    protect(sock)
-                    sock.soTimeout = NETBIOS_PER_IP_MS
-                    sock.send(DatagramPacket(query, query.size, InetAddress.getByName(ip), 137))
-                    val buf = ByteArray(1_024)
-                    val pkt = DatagramPacket(buf, buf.size)
-                    sock.receive(pkt)
-                    sock.close()
-                    parseNetBiosResponse(pkt.data, pkt.length)?.let { name ->
-                        // Follow up with SMB probe to retrieve the Windows OS version string.
-                        val os = probeSmb(ip)
-                        result[ip] = if (os != null) "$name\n$os" else name
+                    DatagramSocket().use { sock ->
+                        protect(sock)
+                        sock.soTimeout = NETBIOS_PER_IP_MS
+                        sock.send(DatagramPacket(query, query.size, InetAddress.getByName(ip), 137))
+                        val buf = ByteArray(1_024)
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        parseNetBiosResponse(pkt.data, pkt.length)?.let { name ->
+                            // Follow up with SMB probe to retrieve the Windows OS version string.
+                            val os = probeSmb(ip)
+                            result[ip] = if (os != null) "$name\n$os" else name
+                        }
                     }
                 } catch (_: Exception) {}
             }
@@ -496,7 +520,15 @@ class GhostVpnService : VpnService() {
     private fun discoverViaMdns(filterIps: List<String>): Map<String, String> {
         val result = mutableMapOf<String, String>()
         val group  = InetAddress.getByName("224.0.0.251")
+        var multicastLock: WifiManager.MulticastLock? = null
         try {
+            // Many Android OEMs throttle/drop multicast to apps unless a
+            // MulticastLock is held (even with active WiFi).
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            multicastLock = wifi?.createMulticastLock("ghostscan_mdns")
+            multicastLock?.setReferenceCounted(false)
+            multicastLock?.acquire()
+
             // MulticastSocket(5353) sets SO_REUSEADDR so it can co-exist with
             // Android’s NSD service that also binds port 5353.
             MulticastSocket(5353).use { socket ->
@@ -525,7 +557,8 @@ class GhostVpnService : VpnService() {
                         val pkt = DatagramPacket(buf, buf.size)
                         socket.receive(pkt)
                         val ip = pkt.address.hostAddress ?: continue
-                        if (filterIps.isNotEmpty() && ip !in filterIps) continue
+                        // Keep filter advisory only: mDNS can reveal devices
+                        // that did not answer TCP probes but are still alive.
                         if (ip in result) continue
                         val info = parseMdnsResponse(pkt.data, pkt.length) ?: continue
                         result[ip] = info
@@ -533,7 +566,60 @@ class GhostVpnService : VpnService() {
                 }
                 try { @Suppress("DEPRECATION") socket.leaveGroup(group) } catch (_: Exception) {}
             }
-        } catch (_: Exception) {}
+
+            // OEM fallback: some stacks drop multicast responses even with
+            // MulticastLock. Probe alive IPs directly on UDP/5353.
+            if (result.isEmpty() && filterIps.isNotEmpty()) {
+                result.putAll(discoverViaMdnsUnicast(filterIps))
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { multicastLock?.release() } catch (_: Exception) {}
+        }
+        return result
+    }
+
+    /**
+     * Fallback for OEMs where multicast mDNS reception is unreliable.
+     * Sends DNS-SD PTR queries directly to known alive IPs on UDP/5353.
+     */
+    private fun discoverViaMdnsUnicast(targetIps: List<String>): Map<String, String> {
+        if (targetIps.isEmpty()) return emptyMap()
+        val result = ConcurrentHashMap<String, String>()
+        val pool = Executors.newFixedThreadPool(minOf(targetIps.size, 12))
+
+        targetIps.forEach { ip ->
+            pool.submit {
+                try {
+                    DatagramSocket().use { sock ->
+                        protect(sock)
+                        sock.soTimeout = 700
+
+                        // Keep payload small and ask for common discovery root.
+                        val q = buildMdnsQuery(listOf("_services._dns-sd._udp.local"))
+                        sock.send(DatagramPacket(q, q.size, InetAddress.getByName(ip), 5353))
+
+                        val deadline = System.currentTimeMillis() + 1800L
+                        val buf = ByteArray(4096)
+                        while (System.currentTimeMillis() < deadline) {
+                            try {
+                                val pkt = DatagramPacket(buf, buf.size)
+                                sock.receive(pkt)
+                                val srcIp = pkt.address.hostAddress ?: continue
+                                if (srcIp != ip) continue
+                                val info = parseMdnsResponse(pkt.data, pkt.length) ?: continue
+                                result.putIfAbsent(srcIp, info)
+                            } catch (_: java.net.SocketTimeoutException) {
+                                break
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        pool.shutdown()
+        pool.awaitTermination(3_000L, TimeUnit.MILLISECONDS)
         return result
     }
 
@@ -569,6 +655,7 @@ class GhostVpnService : VpnService() {
         repeat(qdCount) { if (pos < len) { pos = skipDnsName(data, len, pos); pos += 4 } }
         var friendly: String? = null
         var service:  String? = null
+        val txtHints = linkedMapOf<String, String>()
         repeat(anCount + arCount) {
             if (pos >= len) return@repeat
             val (rrName, nameEnd) = readDnsName(data, len, pos)
@@ -594,10 +681,47 @@ class GhostVpnService : VpnService() {
                             friendly = host.replace("-", " ")
                     }
                 }
+                16 -> { // TXT record: key=value hints (mac, id, model, etc.)
+                    val txt = parseDnsTxt(data, rdStart, rdLen)
+                    for ((k, v) in txt) {
+                        val key = k.lowercase()
+                        if (v.isBlank()) continue
+                        if (key in setOf("mac", "id", "model", "serial", "md", "pv")) {
+                            if (!txtHints.containsKey(key)) txtHints[key] = v
+                        }
+                    }
+                }
             }
         }
-        friendly?.let { name -> service?.let { svc -> "$name [$svc]" } ?: name }
+        val base = friendly?.let { name -> service?.let { svc -> "$name [$svc]" } ?: name }
+            ?: return null
+        if (txtHints.isEmpty()) return base
+        val txtFlat = txtHints.entries.joinToString(";") { "${it.key}=${it.value}" }
+        "$base | $txtFlat"
         } catch (_: Exception) { null }
+    }
+
+    /** Parses DNS TXT RDATA (sequence of length-prefixed strings) into key-value pairs. */
+    private fun parseDnsTxt(data: ByteArray, start: Int, len: Int): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        var i = start
+        val end = start + len
+        while (i < end) {
+            val n = data[i].toInt() and 0xFF
+            i++
+            if (n <= 0 || i + n > end) break
+            val item = try { String(data, i, n, Charsets.UTF_8) } catch (_: Exception) { "" }
+            i += n
+            if (item.isBlank()) continue
+            val eq = item.indexOf('=')
+            if (eq <= 0 || eq >= item.length - 1) continue
+            val key = item.substring(0, eq).trim().lowercase()
+            val value = item.substring(eq + 1).trim()
+            if (key.isNotBlank() && value.isNotBlank()) {
+                if (!out.containsKey(key)) out[key] = value
+            }
+        }
+        return out
     }
 
     /** Reads a DNS name handling compression pointers. Returns (name, endOffset). */
@@ -675,7 +799,8 @@ class GhostVpnService : VpnService() {
      * UDP packets are forwarded (including DNS) and reflected back into the TUN.
      * TCP/ICMP/ICMPv6 are currently tracked as flow metadata only.
      */
-    private fun runCapture() {
+    private fun runCapture(sessionId: Long) {
+        if (!isSessionActive(sessionId)) return
         // Detect the DNS servers configured on the active network.
         val systemDns = detectSystemDns()
 
@@ -699,9 +824,12 @@ class GhostVpnService : VpnService() {
         }
 
         tun = builder.establish() ?: run {
-            emit("capture_error", mapOf("message" to "TUN establish failed"))
+            if (isSessionActive(sessionId)) {
+                emit("capture_error", mapOf("message" to "TUN establish failed"))
+            }
             return
         }
+        if (!isSessionActive(sessionId)) return
         running.set(true)
         emit("capture_started", emptyMap<String, String>())
 
@@ -712,7 +840,7 @@ class GhostVpnService : VpnService() {
 
         try {
             var lastCleanupMs = 0L
-            while (running.get()) {
+            while (running.get() && isSessionActive(sessionId)) {
                 val len = try { tunIn.read(buf) } catch (_: Exception) { break }
                 if (len < 0) break
                 if (len < 20) continue
@@ -728,8 +856,10 @@ class GhostVpnService : VpnService() {
             tcpSessions.clear()
             closeAllTcpRelays()
             pool.shutdownNow()
-            emit("capture_stopped", emptyMap<String, String>())
-            teardown()
+            if (isSessionActive(sessionId)) {
+                emit("capture_stopped", emptyMap<String, String>())
+            }
+            teardown(sessionId)
         }
     }
 
@@ -1771,6 +1901,9 @@ class GhostVpnService : VpnService() {
                             "flowDropped" to droppedFlowEvents.get().toString(),
                             "activeRelays" to tcpRelays.size.toString(),
                             "running" to running.get().toString(),
+                            "sessionId" to activeSessionId.toString(),
+                            "mode" to activeMode,
+                            "tunActive" to (tun != null).toString(),
                         ),
                     ),
                 )
@@ -1802,7 +1935,12 @@ class GhostVpnService : VpnService() {
         eventQueueSize.set(0)
     }
 
-    private fun teardown() {
+    private fun beginNewSession(mode: String): Long {
+        val newSessionId = sessionCounter.incrementAndGet()
+        activeSessionId = newSessionId
+        activeMode = mode
+
+        // Force previous workers to observe shutdown quickly.
         running.set(false)
         closeAllTcpRelays()
         tcpSessions.clear()
@@ -1814,6 +1952,29 @@ class GhostVpnService : VpnService() {
         lastDiagEmitMs = 0L
         try { tun?.close() } catch (_: Exception) {}
         tun = null
+
+        return newSessionId
+    }
+
+    private fun isSessionActive(sessionId: Long): Boolean = activeSessionId == sessionId
+
+    private fun teardown(sessionId: Long, force: Boolean = false) {
+        if (!force && !isSessionActive(sessionId)) return
+        running.set(false)
+        closeAllTcpRelays()
+        tcpSessions.clear()
+        udpFlowLastEmit.clear()
+        mainHandler.removeCallbacks(drainRunnable)
+        drainScheduled.set(false)
+        clearEventQueue()
+        droppedFlowEvents.set(0)
+        lastDiagEmitMs = 0L
+        try { tun?.close() } catch (_: Exception) {}
+        tun = null
+        if (force || activeSessionId == sessionId) {
+            activeSessionId = 0L
+            activeMode = "idle"
+        }
         stopSelf()
     }
 }

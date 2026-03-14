@@ -274,6 +274,10 @@ DeviceType classifyDevice({
     'firetv',
     'fire-tv',
     'roku',
+    'playstation',
+    'ps4',
+    'ps5',
+    'spzc-',
     'smarttv',
     'bravia',
     'webos',
@@ -295,6 +299,11 @@ DeviceType classifyDevice({
       '_googlecast',
       'chromecast',
       'roku',
+      'playstation',
+      'ps4',
+      'ps5',
+      'spzc-',
+      '_spotify-connect',
     ])) {
       return DeviceType.smartTv;
     }

@@ -13,7 +13,7 @@
 - **Framework:** Flutter (Dart)
 - **UI Language:** English only
 - **UI Theme:** Dark cyberpunk / hacker aesthetic (neon accents on dark backgrounds)
-- **Root support:** Dual-mode — enhanced features when root is available, graceful degradation without root
+- **Execution mode:** No-root only - all features must work without privileged access
 
 ---
 
@@ -27,7 +27,7 @@
 - Tap a device to see detailed info and launch per-device tools
 
 ### 2.2 Port Scanner
-- TCP SYN scan (root) and TCP connect scan (no root)
+- TCP connect scan (no-root)
 - Scan common ports (top 100, top 1000) or custom range
 - Detect open, closed, and filtered ports
 - Banner grabbing for service identification
@@ -44,8 +44,7 @@
 - MTR-style combined ping + traceroute view
 
 ### 2.5 Packet Analyzer / Sniffer
-- **Without root:** VPN-based local traffic capture using Android `VpnService` API + pcap4j or similar
-- **With root:** Full interface capture via `tcpdump` binary bundled in app, parsed in real-time
+- VPN-based local traffic capture using Android `VpnService` API + pcap4j or similar
 - Live packet list with protocol filter (TCP, UDP, DNS, HTTP, HTTPS, ARP, ICMP)
 - Packet detail view: headers, payload (hex + ASCII)
 - Capture to `.pcap` file, shareable for analysis in Wireshark
@@ -239,16 +238,12 @@ lib/
 │   │   └── native_arp_service.dart      # /proc/net/arp reader
 │   ├── permissions/
 │   │   └── permission_service.dart
-│   ├── root/
-│   │   └── root_service.dart            # Root detection → isRootedProvider
 │   └── vpn/
 │       └── vpn_bridge.dart              # VpnService MethodChannel bridge
 │
 └── main.dart
 ```
-```
 
-```
 android/
 ├── app/
 │   ├── build.gradle.kts
@@ -310,9 +305,8 @@ assets/
 ### Native Bridge
 | Package | Purpose |
 |---|---|
-| `flutter_ffi` / method channels | Call tcpdump, nmap-style native binaries |
-| `process_run` | Execute shell commands (root context) |
-| `root_checker` | Detect root availability |
+| `flutter_ffi` / method channels | Call Android-native networking helpers via MethodChannel |
+| `process_run` | Execute shell commands (non-privileged diagnostics) |
 
 ### Storage & Database
 | Package | Purpose |
@@ -390,32 +384,9 @@ assets/
 <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 ```
 
-For root features, the app uses `su` shell commands at runtime — no special manifest entry needed.
+## 8. No-Root Execution Principle
 
----
-
-## 8. Root vs Non-Root Feature Matrix
-
-| Feature | No Root | Root |
-|---|---|---|
-| LAN device scan | ✅ (ARP via network APIs) | ✅ (faster, raw ARP) |
-| Port scan | ✅ (TCP connect) | ✅ (SYN scan) |
-| OS detection | ⚠️ partial | ✅ full |
-| Packet capture | ✅ (VpnService, own traffic only) | ✅ (tcpdump, all interface traffic) |
-| HTTP inspector | ✅ (VpnService proxy) | ✅ |
-| ARP monitor | ✅ | ✅ |
-| WiFi scan | ✅ | ✅ |
-| Evil Twin detection | ✅ | ✅ |
-| Bluetooth/BLE scan | ✅ | ✅ |
-| Vuln scanner | ✅ | ✅ |
-| Password auditor | ✅ | ✅ |
-| Wake-on-LAN | ✅ | ✅ |
-| mDNS browser | ✅ | ✅ |
-| IP reputation check | ✅ | ✅ |
-| HTTP headers analyzer | ✅ | ✅ |
-| Traceroute | ⚠️ UDP only | ✅ ICMP + UDP |
-
-The app detects root at startup and shows a banner indicating current mode. Features unavailable without root show a lock icon with explanation.
+All features must remain functional on stock Android devices without root. Any enhancement that requires privileged execution is out of scope for this project.
 
 ---
 
@@ -533,10 +504,10 @@ Create `lib/data/local/database/app_database.dart` with these tables:
 Run `dart run build_runner build` to generate the Drift code.
 - **Why Drift:** It generates type-safe Dart code from your table definitions. Instead of writing raw SQL strings (error-prone), you call methods like `db.devices.insertOne(device)`. It also supports reactive queries — a `Stream<List<Device>>` that auto-updates the UI when the database changes.
 
-#### 1.8 Implement the Root Detection Service
-Create `lib/services/root/root_service.dart` that checks for root via `root_checker` package and exposes a global `isRooted` boolean via a Riverpod provider.
-- Show a persistent banner on the Dashboard: "Root mode active — full features enabled" or "Standard mode — some features limited"
-- **Why check root at startup:** Many features (SYN scan, tcpdump) silently fail without root. Detecting it early lets the UI proactively show/hide features and explain limitations to the user.
+#### 1.8 Define No-Root Runtime Policy
+Document and enforce no-root behavior in UI and services. Do not add startup root checks or root-mode banners.
+
+- **Why:** GhostScan is explicitly no-root only, so every core feature must have a non-privileged implementation.
 
 #### 1.9 Implement the Permission Handling Flow
 Create `lib/services/permissions/permission_service.dart` using `permission_handler`.
@@ -561,9 +532,9 @@ Create `lib/domain/usecases/scan/scan_lan_usecase.dart`.
 - Emit discovered devices as a `Stream<Device>` so the UI updates in real-time as devices are found
 - **Why stream instead of Future:** A Future would make the UI wait until ALL hosts are scanned before showing anything (up to 30 seconds). A Stream emits each discovered device immediately — the list populates live, which feels much faster and more engaging.
 
-#### 2.2 ARP Table Reader (root mode)
-Create `lib/services/root/arp_reader.dart`.
-- Run `cat /proc/net/arp` to read the kernel ARP table
+#### 2.2 ARP/Neighbor Reader (no-root)
+Use non-privileged ARP/neighbor readers from the scan use case (`ip neigh show`, and `/proc/net/arp` only when OEM policy allows it).
+- Read `ip neigh show` and best-effort `/proc/net/arp` without privileged shell
 - Parse the output: IP address ↔ MAC address mapping
 - **Why /proc/net/arp:** On Linux (which Android is based on), the kernel exposes network state as readable files in `/proc`. Reading this file gives you the ARP cache — a list of IP-to-MAC mappings the device has learned from network traffic — much faster than probing every IP.
 
@@ -648,7 +619,7 @@ Create `lib/domain/usecases/tools/ping_usecase.dart` using `dart_ping`.
 #### 3.6 Traceroute
 Create `lib/domain/usecases/tools/traceroute_usecase.dart`.
 - Without root: send UDP packets with increasing TTL (1, 2, 3...) to a high port (e.g., 33434). Each router that drops the packet sends back an ICMP "Time Exceeded" — that's one hop.
-- With root: use ICMP Echo (standard ping-style traceroute), more reliable
+- Keep the implementation no-root and based on UDP TTL probing only.
 - Emit each hop as it's discovered: `Stream<TracerouteHop>` with hop number, IP, hostname (via reverse DNS), RTT
 - UI: vertical list of hops with latency bar and flag/geo icon for each IP
 - **Why TTL trick:** TTL (Time To Live) is a counter in every IP packet that decrements at each router. When it hits 0, the router discards the packet and sends back an ICMP error to the sender — revealing its IP address. By sending packets with TTL=1, 2, 3... you discover each hop one by one.
@@ -667,7 +638,7 @@ Create `lib/domain/usecases/wifi/wifi_scan_usecase.dart` using `wifi_scan`.
 
 **Goal:** Capture live network packets, display them in a real-time protocol-colored list, allow filtering and inspection, and export to `.pcap`.
 
-**What you will learn:** How the Android VpnService API works, what a pcap file format is, how network packets are structured (Ethernet → IP → TCP/UDP → payload), and how to bridge native binaries (tcpdump) into Flutter via method channels.
+**What you will learn:** How the Android VpnService API works, what a pcap file format is, how network packets are structured (Ethernet → IP → TCP/UDP → payload), and how to bridge Android-native networking components into Flutter via method channels.
 
 #### 4.1 VpnService-based Sniffer (no root)
 Create `android/app/src/main/kotlin/.../GhostVpnService.kt`.
@@ -678,13 +649,6 @@ Create `android/app/src/main/kotlin/.../GhostVpnService.kt`.
 - Expose captured packets to Flutter via a `MethodChannel` stream
 - **Why VpnService:** Android's security model prevents apps from reading network traffic without root. The VpnService API is the only officially supported way to inspect traffic without root — Android routes all traffic through your "VPN" (which stays local, never leaves the device).
 - **Important:** Display a privacy notice before activating. The system will show a VPN permission dialog — the user must approve it.
-
-#### 4.2 tcpdump Integration (root)
-- Bundle a pre-compiled `tcpdump` ARM binary in `assets/binaries/tcpdump`
-- On first run with root, copy it to `/data/local/tmp/tcpdump` and `chmod +x`
-- Execute via root shell: `su -c "/data/local/tmp/tcpdump -i any -w - -U"` and read stdout as a binary stream
-- Parse the raw pcap stream in Dart
-- **Why bundle tcpdump:** `tcpdump` is not installed on Android by default. Bundling a static ARM build inside the APK and extracting it at runtime is standard practice for network tools on rooted Android.
 
 #### 4.3 Packet Parser
 Create `lib/data/parsers/packet_parser.dart`.
@@ -725,7 +689,6 @@ Use this checklist if you want GhostScan to be fully usable on a non-rooted Andr
 - [ ] Validate generated `.pcap` by opening it in Wireshark (DNS + TCP packets visible).
 - [ ] Keep JSON/CSV export as fallback when packet-level export is unavailable.
 - [ ] Show privacy notice before the VPN permission request.
-- [ ] Keep `4.2 tcpdump Integration (root)` optional and non-blocking for release.
 
 No-root Phase 4 is considered complete when:
 
@@ -912,7 +875,7 @@ Create `lib/presentation/screens/settings/settings_screen.dart`.
 Create a 4-screen onboarding that runs only on first launch:
 1. Welcome to GhostScan — what it does
 2. Permissions explained — why Location, Bluetooth, Notifications are needed
-3. Root mode — what changes with/without root
+3. No-root execution model — limits, expectations, and privacy notes
 4. Legal disclaimer — agree before proceeding
 - **Why onboarding matters:** Network scanning tools can be alarming to users who don't understand what they're seeing. A clear onboarding sets expectations, explains each permission honestly, and ensures the user consents to the legal disclaimer.
 
@@ -923,7 +886,7 @@ Create a 4-screen onboarding that runs only on first launch:
 - All business logic lives in `domain/usecases/` — UI never calls repositories directly
 - Use `freezed` for all entities and states
 - Every screen has its own `ViewModel` (Riverpod `StateNotifier`)
-- Native operations (root shell, VPN) are always wrapped in a `Service` class with a clean Dart interface
+- Native operations (VPN, ARP bridge, platform channels) are always wrapped in a `Service` class with a clean Dart interface
 - Error handling: use `Either<Failure, T>` (from `fpdart`) for all use cases
 - No hardcoded strings in UI — use a `AppStrings` constants class
 - Async operations must show loading state and handle errors gracefully in the UI
@@ -943,7 +906,7 @@ Create a 4-screen onboarding that runs only on first launch:
 
 ---
 
-## 12. Root-Level Files Reference
+## 12. Top-Level Files Reference
 
 | File | Purpose |
 |---|---|
@@ -961,3 +924,4 @@ Create a 4-screen onboarding that runs only on first launch:
 ---
 
 *Last updated: 2026 — maintained alongside the codebase. Update this document when architecture or feature scope changes.*
+
