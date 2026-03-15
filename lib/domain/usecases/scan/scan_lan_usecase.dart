@@ -116,8 +116,12 @@ class ScanLanUseCase {
   // Each IP probes all ports in parallel → 20 IPs × 11 ports = 220 FDs max.
   static const _concurrency = 20;
 
+  // GhostVpnService TUN subnet. During fast mode-switches NetworkInfo may
+  // briefly report this IP before Android restores the WiFi interface state.
+  static const _vpnTunPrefix = '10.99.99.';
+
   /// Returns the local WiFi IP (e.g. "192.168.1.5"), or `null` if not on WiFi.
-  Future<String?> getLocalIp() => NetworkInfo().getWifiIP();
+  Future<String?> getLocalIp() => _getStableWifiIp(NetworkInfo());
 
   /// Runs the LAN scan and emits each [Device] as soon as it is confirmed alive.
   ///
@@ -132,12 +136,15 @@ class ScanLanUseCase {
 
   Future<void> _runScan(StreamController<Device> sink) async {
     final info = NetworkInfo();
-    final localIp = await info.getWifiIP();
+    final localIp = await _getStableWifiIp(info);
     if (localIp == null) return;
 
     // Cache the gateway IP for the duration of this scan so _buildAndEmit
     // can classify the router with certainty regardless of its last octet.
-    _gatewayIp = await info.getWifiGatewayIP();
+    _gatewayIp = await _safeNetworkInfoCall(
+      () => info.getWifiGatewayIP(),
+      label: 'getWifiGatewayIP',
+    );
     _localIp = localIp;
     _log.d('[LAN] gateway: $_gatewayIp  localIp: $_localIp');
 
@@ -157,7 +164,10 @@ class ScanLanUseCase {
     // vendor (TP-Link, ASUS, Netgear…) even when ARP doesn't return a LAN MAC.
     // Android randomizes MACs with the locally-administered bit set (bit 1 of
     // first byte), so we skip OUI lookup for those — it would return null.
-    final bssid = await info.getWifiBSSID();
+    final bssid = await _safeNetworkInfoCall(
+      () => info.getWifiBSSID(),
+      label: 'getWifiBSSID',
+    );
     if (bssid != null && bssid.isNotEmpty && !_isBssidRandomized(bssid)) {
       _gatewayBssidVendor = await _oui.lookup(bssid);
       _log.d('[LAN] BSSID: $bssid → vendor: $_gatewayBssidVendor');
@@ -166,7 +176,10 @@ class ScanLanUseCase {
     }
 
     // Derive host IP range from real subnet mask.
-    final maskStr = await info.getWifiSubmask();
+    final maskStr = await _safeNetworkInfoCall(
+      () => info.getWifiSubmask(),
+      label: 'getWifiSubmask',
+    );
     final ipInt = _ipToInt(localIp);
     final maskInt = (maskStr != null && maskStr.isNotEmpty)
         ? _ipToInt(maskStr)
@@ -541,6 +554,40 @@ class ScanLanUseCase {
           mdnsInfoOverride: mdnsData[ip],
         );
       }
+    }
+  }
+
+  static bool _looksLikeVpnTunIp(String ip) => ip.startsWith(_vpnTunPrefix);
+
+  static Future<String?> _getStableWifiIp(NetworkInfo info) async {
+    const maxAttempts = 8;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      final ip = await _safeNetworkInfoCall(
+        () => info.getWifiIP(),
+        label: 'getWifiIP',
+      );
+      if (ip == null || ip.isEmpty) {
+        await Future.delayed(const Duration(milliseconds: 180));
+        continue;
+      }
+      if (_looksLikeVpnTunIp(ip)) {
+        await Future.delayed(const Duration(milliseconds: 220));
+        continue;
+      }
+      return ip;
+    }
+    return null;
+  }
+
+  static Future<T?> _safeNetworkInfoCall<T>(
+    Future<T?> Function() op, {
+    required String label,
+  }) async {
+    try {
+      return await op();
+    } catch (e) {
+      _log.w('[LAN] NetworkInfo.$label failed: $e');
+      return null;
     }
   }
 

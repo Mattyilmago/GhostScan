@@ -285,6 +285,17 @@ class _VpnDiscoveryCard extends StatelessWidget {
 
   final Device device;
 
+  static String _humanizeServiceLabel(String raw) {
+    final value = raw.trim().toLowerCase();
+    if (value == 'udp/5353' || value == '5353' || value == 'mdns') {
+      return 'Bonjour / mDNS';
+    }
+    if (value == 'udp/1900' || value == '1900' || value == 'ssdp') {
+      return 'SSDP / UPnP';
+    }
+    return raw;
+  }
+
   /// Splits the raw SSDP SERVER string into a (os, product, upnpVersion) record.
   static ({String? os, String? product, String? upnpVersion}) _parseSsdp(
     String raw,
@@ -434,23 +445,28 @@ class _VpnDiscoveryCard extends StatelessWidget {
           // ── mDNS section ───────────────────────────────────────────────
           if (mdns != null) ...[
             _subLabel(context, 'mDNS / Bonjour'),
-            _row(
-              context,
-              Icons.devices_other,
-              'Device',
-              mdns.split(' [').first,
+            Builder(
+              builder: (_) {
+                final deviceLabel = mdns.split(' [').first;
+                final normalized = deviceLabel.toLowerCase() == 'mdns responder'
+                    ? 'Bonjour / mDNS responder'
+                    : deviceLabel;
+                return _row(context, Icons.devices_other, 'Device', normalized);
+              },
             ),
             if (mdns.contains('['))
               _row(
                 context,
                 Icons.miscellaneous_services,
                 'Service',
-                mdns
-                    .replaceAll('[', '')
-                    .replaceAll(']', '')
-                    .split(' ')
-                    .skip(1)
-                    .join(' '),
+                _humanizeServiceLabel(
+                  mdns
+                      .replaceAll('[', '')
+                      .replaceAll(']', '')
+                      .split(' ')
+                      .skip(1)
+                      .join(' '),
+                ),
               ),
             _rawText(context, mdns),
           ],

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../../services/permissions/permission_service.dart';
 
@@ -56,8 +57,8 @@ class _AnimatedSplashScreenState extends State<AnimatedSplashScreen> {
                 ],
               ),
               clipBehavior: Clip.antiAlias,
-              child: Image.asset(
-                'assets/icon/GhostScan_icon.png',
+              child: SvgPicture.asset(
+                'assets/icon/GhostScan_Icon.svg',
                 fit: BoxFit.contain,
               ),
             ),

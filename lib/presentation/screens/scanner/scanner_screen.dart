@@ -1,6 +1,8 @@
-﻿import 'dart:math' as math;
+﻿import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -9,8 +11,47 @@ import 'package:network_info_plus/network_info_plus.dart';
 import '../../../core/theme/cyberpunk_theme.dart';
 import '../../../core/theme/device_type_theme.dart';
 import '../../../domain/entities/device.dart';
+import '../../../services/vpn/vpn_bridge.dart';
 import '../../providers/scan_providers.dart';
 import '../../viewmodels/scan_viewmodel.dart';
+
+void _showVpnPreemptedSnack(
+  BuildContext context, {
+  required String stoppedLabel,
+}) {
+  final messenger = ScaffoldMessenger.of(context);
+  messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 3),
+        backgroundColor: CyberpunkColors.surfaceVariant,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: CyberpunkColors.warning),
+        ),
+        content: Row(
+          children: [
+            const Icon(
+              Icons.vpn_lock,
+              color: CyberpunkColors.warning,
+              size: 18,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Modalita $stoppedLabel disattivata automaticamente per avviare LAN Scan.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: CyberpunkColors.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+}
 
 // Simple one-off provider to show the SSID in the info bar.
 final _ssidProvider = FutureProvider<String?>(
@@ -19,7 +60,13 @@ final _ssidProvider = FutureProvider<String?>(
 
 // Reads the WiFi subnet mask and returns the CIDR prefix length (e.g. 24).
 final _subnetPrefixProvider = FutureProvider<int?>((ref) async {
-  final mask = await NetworkInfo().getWifiSubmask();
+  String? mask;
+  try {
+    mask = await NetworkInfo().getWifiSubmask();
+  } on PlatformException {
+    // During VPN teardown/start races the plugin can transiently fail.
+    return null;
+  }
   if (mask == null || mask.isEmpty) return null;
   final maskInt = mask
       .split('.')
@@ -123,8 +170,20 @@ class ScannerScreen extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: _ScanButton(
               scan: scan,
-              onStart: () =>
-                  ref.read(scanNotifierProvider.notifier).startScan(),
+              onStart: () {
+                unawaited(() async {
+                  final preempted = await ref
+                      .read(scanNotifierProvider.notifier)
+                      .startScan();
+                  if (!context.mounted) return;
+                  if (preempted == VpnMode.capture) {
+                    _showVpnPreemptedSnack(
+                      context,
+                      stoppedLabel: 'Traffic Monitor VPN',
+                    );
+                  }
+                }());
+              },
               onReset: () => ref.read(scanNotifierProvider.notifier).reset(),
             ),
           ).animate().fadeIn(delay: 100.ms),

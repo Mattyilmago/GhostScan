@@ -43,6 +43,8 @@ class VpnScanResult {
   final String? errorMessage;
 }
 
+enum VpnMode { discovery, capture }
+
 class VpnBridge {
   VpnBridge._();
 
@@ -53,6 +55,43 @@ class VpnBridge {
 
   static StreamController<VpnScanResult>? _controller;
   static StreamSubscription<dynamic>? _rawSub;
+  static VpnMode? _activeMode;
+  static int _activeSessionId = 0;
+  static int _sessionCounter = 0;
+  static Future<void> Function()? _onDiscoveryStopRequested;
+  static Future<void> Function()? _onCaptureStopRequested;
+
+  static VpnMode? get activeMode => _activeMode;
+
+  static void claimMode(VpnMode mode) {
+    _activeMode = mode;
+  }
+
+  static void releaseMode(VpnMode mode) {
+    if (_activeMode == mode) _activeMode = null;
+  }
+
+  static void bindDiscoveryStop(Future<void> Function()? callback) {
+    _onDiscoveryStopRequested = callback;
+  }
+
+  static void bindCaptureStop(Future<void> Function()? callback) {
+    _onCaptureStopRequested = callback;
+  }
+
+  static Future<VpnMode?> preemptForStart(VpnMode nextMode) async {
+    final current = _activeMode;
+    if (current == null || current == nextMode) return null;
+
+    if (current == VpnMode.discovery) {
+      await _onDiscoveryStopRequested?.call();
+      await stop();
+    } else {
+      await _onCaptureStopRequested?.call();
+      await stopCapture();
+    }
+    return current;
+  }
 
   // Permission
   static Future<bool> hasPermission() async {
@@ -80,6 +119,9 @@ class VpnBridge {
   }) {
     if (!Platform.isAndroid) return const Stream.empty();
 
+    final sessionId = ++_sessionCounter;
+    _activeSessionId = sessionId;
+    _activeMode = VpnMode.discovery;
     _teardown();
     final controller = StreamController<VpnScanResult>.broadcast(
       onCancel: _teardown,
@@ -88,17 +130,21 @@ class VpnBridge {
 
     _rawSub = _events.receiveBroadcastStream().listen(
       (event) {
+        if (sessionId != _activeSessionId) return;
         if (event is! Map) return;
         final result = _parse(event);
         _log.d('[VPN] ${result.type} -> ${result.data}');
         controller.add(result);
         if (result.type == VpnResultType.done ||
             result.type == VpnResultType.error) {
+          _clearActiveSession(sessionId);
           controller.close();
         }
       },
       onError: (Object e) {
+        if (sessionId != _activeSessionId) return;
         _log.w('[VPN] event stream error: $e');
+        _clearActiveSession(sessionId);
         controller.close();
       },
     );
@@ -109,7 +155,9 @@ class VpnBridge {
           'aliveIps': aliveIps,
         })
         .catchError((Object e) {
+          if (sessionId != _activeSessionId) return;
           _log.w('[VPN] startVpnScan failed: $e');
+          _clearActiveSession(sessionId);
           controller.close();
         });
 
@@ -118,6 +166,8 @@ class VpnBridge {
 
   static Future<void> stop() async {
     if (!Platform.isAndroid) return;
+    _activeMode = null;
+    _activeSessionId = 0;
     try {
       await _method.invokeMethod<void>('stopVpnScan');
     } catch (_) {}
@@ -128,6 +178,9 @@ class VpnBridge {
   static Stream<VpnScanResult> startCapture({String mode = 'full'}) {
     if (!Platform.isAndroid) return const Stream.empty();
 
+    final sessionId = ++_sessionCounter;
+    _activeSessionId = sessionId;
+    _activeMode = VpnMode.capture;
     _teardown();
     final controller = StreamController<VpnScanResult>.broadcast(
       onCancel: _teardown,
@@ -136,6 +189,7 @@ class VpnBridge {
 
     _rawSub = _events.receiveBroadcastStream().listen(
       (event) {
+        if (sessionId != _activeSessionId) return;
         if (event is! Map) return;
         final result = _parse(event);
         _log.d('[VPN-CAP] ${result.type} -> ${result.data}');
@@ -143,11 +197,14 @@ class VpnBridge {
         if (result.type == VpnResultType.captureStopped ||
             result.type == VpnResultType.captureError ||
             result.type == VpnResultType.error) {
+          _clearActiveSession(sessionId);
           controller.close();
         }
       },
       onError: (Object e) {
+        if (sessionId != _activeSessionId) return;
         _log.w('[VPN-CAP] stream error: $e');
+        _clearActiveSession(sessionId);
         controller.close();
       },
     );
@@ -155,7 +212,9 @@ class VpnBridge {
     _method.invokeMethod<void>('startVpnCapture', {'mode': mode}).catchError((
       Object e,
     ) {
+      if (sessionId != _activeSessionId) return;
       _log.w('[VPN-CAP] startVpnCapture failed: $e');
+      _clearActiveSession(sessionId);
       controller.close();
     });
 
@@ -164,6 +223,8 @@ class VpnBridge {
 
   static Future<void> stopCapture() async {
     if (!Platform.isAndroid) return;
+    _activeMode = null;
+    _activeSessionId = 0;
     try {
       await _method.invokeMethod<void>('stopVpnCapture');
     } catch (_) {}
@@ -176,6 +237,12 @@ class VpnBridge {
     _rawSub = null;
     _controller?.close();
     _controller = null;
+  }
+
+  static void _clearActiveSession(int sessionId) {
+    if (_activeSessionId != sessionId) return;
+    _activeMode = null;
+    _activeSessionId = 0;
   }
 
   static VpnScanResult _parse(Map<dynamic, dynamic> event) {

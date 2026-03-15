@@ -23,6 +23,44 @@ enum TrafficViewMode { raw, logical }
 
 enum TrafficEventKind { dns, flow }
 
+void _showVpnPreemptedSnack(
+  BuildContext context, {
+  required String stoppedLabel,
+}) {
+  final messenger = ScaffoldMessenger.of(context);
+  messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 3),
+        backgroundColor: CyberpunkColors.surfaceVariant,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: CyberpunkColors.warning),
+        ),
+        content: Row(
+          children: [
+            const Icon(
+              Icons.vpn_lock,
+              color: CyberpunkColors.warning,
+              size: 18,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Modalita $stoppedLabel disattivata automaticamente per avviare Traffic Monitor.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: CyberpunkColors.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+}
+
 class LogicalSessionItem {
   const LogicalSessionItem({
     required this.kind,
@@ -325,7 +363,9 @@ class TrafficDeviceMonitorState {
 
 class TrafficDeviceMonitorNotifier
     extends StateNotifier<TrafficDeviceMonitorState> {
-  TrafficDeviceMonitorNotifier() : super(const TrafficDeviceMonitorState());
+  TrafficDeviceMonitorNotifier() : super(const TrafficDeviceMonitorState()) {
+    VpnBridge.bindCaptureStop(_stopFromPreemption);
+  }
 
   StreamSubscription<VpnScanResult>? _sub;
   final Map<String, String> _domainByIp = <String, String>{};
@@ -334,11 +374,58 @@ class TrafficDeviceMonitorNotifier
   final Map<String, TrafficEventItem> _tcpFlowByKey = {};
   // DNS + UDP + ICMP events kept in chronological order.
   final List<TrafficEventItem> _otherEvents = [];
+  Timer? _safetyStopTimer;
 
   static const int _maxOtherEvents = 4000;
+  static const Duration _maxCaptureSession = Duration(minutes: 5);
 
-  Future<void> start() async {
-    if (state.isRunning || state.isStarting) return;
+  void _armSafetyStopTimer() {
+    _safetyStopTimer?.cancel();
+    _safetyStopTimer = Timer(_maxCaptureSession, () {
+      unawaited(_stopForSafetyTimeout());
+    });
+  }
+
+  void _cancelSafetyStopTimer() {
+    _safetyStopTimer?.cancel();
+    _safetyStopTimer = null;
+  }
+
+  Future<void> _stopForSafetyTimeout() async {
+    if (!state.isRunning && !state.isStarting) return;
+    await stop();
+    state = state.copyWith(
+      error:
+          'Traffic Monitor arrestato automaticamente dopo 5 minuti per ridurre lag e consumo.',
+    );
+  }
+
+  Future<void> stopForBackground() async {
+    if (!state.isRunning && !state.isStarting) return;
+    await stop();
+    state = state.copyWith(
+      error:
+          'Traffic Monitor arrestato automaticamente perche l\'app non era in primo piano.',
+    );
+  }
+
+  Future<void> _stopFromPreemption() async {
+    _cancelSafetyStopTimer();
+    await _sub?.cancel();
+    _sub = null;
+    VpnBridge.releaseMode(VpnMode.capture);
+    state = state.copyWith(
+      isStarting: false,
+      isRunning: false,
+      isPaused: false,
+    );
+  }
+
+  Future<VpnMode?> start() async {
+    if (state.isRunning || state.isStarting) return null;
+
+    final preemptedMode = await VpnBridge.preemptForStart(VpnMode.capture);
+    VpnBridge.claimMode(VpnMode.capture);
 
     state = state.copyWith(isStarting: true, clearError: true);
 
@@ -346,24 +433,22 @@ class TrafficDeviceMonitorNotifier
     if (!hasPermission) {
       final granted = await VpnBridge.requestPermission();
       if (!granted) {
+        VpnBridge.releaseMode(VpnMode.capture);
         state = state.copyWith(
           isStarting: false,
           isRunning: false,
           error: 'VPN permission denied.',
         );
-        return;
+        return preemptedMode;
       }
     }
-
-    // Avoid overlap with LAN-scan discovery mode that uses the same
-    // GhostVpnService instance/state.
-    await VpnBridge.stop();
-    await Future.delayed(const Duration(milliseconds: 180));
 
     await _sub?.cancel();
     _sub = VpnBridge.startCapture(mode: 'full').listen(
       _handleResult,
       onError: (Object e) {
+        _cancelSafetyStopTimer();
+        VpnBridge.releaseMode(VpnMode.capture);
         state = state.copyWith(
           isStarting: false,
           isRunning: false,
@@ -371,14 +456,21 @@ class TrafficDeviceMonitorNotifier
         );
       },
       onDone: () {
+        _cancelSafetyStopTimer();
+        VpnBridge.releaseMode(VpnMode.capture);
         state = state.copyWith(isStarting: false, isRunning: false);
       },
     );
+    _armSafetyStopTimer();
+
+    return preemptedMode;
   }
 
   Future<void> stop() async {
+    _cancelSafetyStopTimer();
     await _sub?.cancel();
     _sub = null;
+    VpnBridge.releaseMode(VpnMode.capture);
     await VpnBridge.stopCapture();
     state = state.copyWith(
       isStarting: false,
@@ -655,6 +747,9 @@ class TrafficDeviceMonitorNotifier
 
   @override
   void dispose() {
+    VpnBridge.bindCaptureStop(null);
+    _cancelSafetyStopTimer();
+    VpnBridge.releaseMode(VpnMode.capture);
     unawaited(_sub?.cancel());
     unawaited(VpnBridge.stopCapture());
     super.dispose();
@@ -676,12 +771,31 @@ class TrafficDeviceMonitorScreen extends ConsumerStatefulWidget {
 }
 
 class _TrafficDeviceMonitorScreenState
-    extends ConsumerState<TrafficDeviceMonitorScreen> {
+    extends ConsumerState<TrafficDeviceMonitorScreen>
+    with WidgetsBindingObserver {
   final _searchCtrl = TextEditingController();
   TrafficViewMode _viewMode = TrafficViewMode.raw;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(
+        ref.read(trafficDeviceMonitorProvider.notifier).stopForBackground(),
+      );
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -725,7 +839,16 @@ class _TrafficDeviceMonitorScreenState
                     if (state.isRunning) {
                       notifier.stop();
                     } else {
-                      notifier.start();
+                      unawaited(() async {
+                        final preempted = await notifier.start();
+                        if (!context.mounted) return;
+                        if (preempted == VpnMode.discovery) {
+                          _showVpnPreemptedSnack(
+                            context,
+                            stoppedLabel: 'LAN Scan VPN',
+                          );
+                        }
+                      }());
                     }
                   },
                   onPauseResume: notifier.togglePause,

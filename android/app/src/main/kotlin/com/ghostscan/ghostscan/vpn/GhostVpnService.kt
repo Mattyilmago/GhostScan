@@ -97,6 +97,21 @@ class GhostVpnService : VpnService() {
             "_services._dns-sd._udp.local", // DNS-SD service enumeration
         )
 
+        // Unicast fallback: include high-signal service queries, not only
+        // generic DNS-SD enumeration, to obtain richer device labels.
+        private val MDNS_UNICAST_SERVICES = listOf(
+            "_services._dns-sd._udp.local",
+            "_googlecast._tcp.local",
+            "_airplay._tcp.local",
+            "_raop._tcp.local",
+            "_spotify-connect._tcp.local",
+            "_homekit._tcp.local",
+            "_androidtvremote2._tcp.local",
+            "_apple-mobdev2._tcp.local",
+            "_workstation._tcp.local",
+            "_http._tcp.local",
+        )
+
         /**
          * Set by [MainActivity]'s EventChannel StreamHandler; written from
          * the main thread, read from [GhostVpnWorker] via [emit].
@@ -559,9 +574,11 @@ class GhostVpnService : VpnService() {
                         val ip = pkt.address.hostAddress ?: continue
                         // Keep filter advisory only: mDNS can reveal devices
                         // that did not answer TCP probes but are still alive.
-                        if (ip in result) continue
                         val info = parseMdnsResponse(pkt.data, pkt.length) ?: continue
-                        result[ip] = info
+                        val previous = result[ip]
+                        if (previous == null || mdnsInfoScore(info) > mdnsInfoScore(previous)) {
+                            result[ip] = info
+                        }
                     } catch (_: java.net.SocketTimeoutException) {}
                 }
                 try { @Suppress("DEPRECATION") socket.leaveGroup(group) } catch (_: Exception) {}
@@ -595,9 +612,11 @@ class GhostVpnService : VpnService() {
                         protect(sock)
                         sock.soTimeout = 700
 
-                        // Keep payload small and ask for common discovery root.
-                        val q = buildMdnsQuery(listOf("_services._dns-sd._udp.local"))
-                        sock.send(DatagramPacket(q, q.size, InetAddress.getByName(ip), 5353))
+                        // Send both generic enumeration and targeted service queries.
+                        for (batch in MDNS_UNICAST_SERVICES.chunked(4)) {
+                            val q = buildMdnsQuery(batch)
+                            sock.send(DatagramPacket(q, q.size, InetAddress.getByName(ip), 5353))
+                        }
 
                         val deadline = System.currentTimeMillis() + 1800L
                         val buf = ByteArray(4096)
@@ -608,7 +627,13 @@ class GhostVpnService : VpnService() {
                                 val srcIp = pkt.address.hostAddress ?: continue
                                 if (srcIp != ip) continue
                                 val info = parseMdnsResponse(pkt.data, pkt.length) ?: continue
-                                result.putIfAbsent(srcIp, info)
+                                result.compute(srcIp) { _, old ->
+                                    if (old == null || mdnsInfoScore(info) > mdnsInfoScore(old)) {
+                                        info
+                                    } else {
+                                        old
+                                    }
+                                }
                             } catch (_: java.net.SocketTimeoutException) {
                                 break
                             }
@@ -650,13 +675,15 @@ class GhostVpnService : VpnService() {
         return try {
         val qdCount = ((data[4].toInt() and 0xFF) shl 8) or (data[5].toInt() and 0xFF)
         val anCount = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
+        val nsCount = ((data[8].toInt() and 0xFF) shl 8) or (data[9].toInt() and 0xFF)
         val arCount = ((data[10].toInt() and 0xFF) shl 8) or (data[11].toInt() and 0xFF)
         var pos = 12
         repeat(qdCount) { if (pos < len) { pos = skipDnsName(data, len, pos); pos += 4 } }
         var friendly: String? = null
         var service:  String? = null
+        val serviceHints = linkedSetOf<String>()
         val txtHints = linkedMapOf<String, String>()
-        repeat(anCount + arCount) {
+        repeat(anCount + nsCount + arCount) {
             if (pos >= len) return@repeat
             val (rrName, nameEnd) = readDnsName(data, len, pos)
             if (nameEnd + 10 > len) { pos = len; return@repeat }
@@ -665,20 +692,42 @@ class GhostVpnService : VpnService() {
             val rdStart = nameEnd + 10
             pos = rdStart + rdLen
             if (pos > len) return@repeat
+            extractMdnsService(rrName)?.let {
+                serviceHints.add(it)
+                if (service == null) service = it
+            }
             when (rrType) {
                 12 -> { // PTR: rrName="_airplay._tcp.local", RDATA="iPhone._airplay._tcp.local"
-                    if (friendly != null) return@repeat
                     val (target, _) = readDnsName(data, len, rdStart)
-                    val first = target.split(".").firstOrNull() ?: return@repeat
-                    if (first.isBlank() || first.startsWith("_")) return@repeat
-                    friendly = first
-                    service  = rrName.split(".").firstOrNull()?.removePrefix("_")?.ifBlank { null }
+                    val first = target.split(".").firstOrNull()?.trim().orEmpty()
+                    if (first.isNotBlank() && !first.startsWith("_")) {
+                        if (friendly == null) {
+                            friendly = first
+                        }
+                        if (service == null) {
+                            service = rrName.split(".").firstOrNull()?.removePrefix("_")?.ifBlank { null }
+                        }
+                    } else if (first.startsWith("_")) {
+                        val svc = first.removePrefix("_").ifBlank { null }
+                        if (svc != null) {
+                            serviceHints.add(svc)
+                            if (service == null) service = svc
+                        }
+                    }
                 }
                 1  -> { // A record: rrName is hostname like "device.local"
                     if (friendly == null) {
                         val host = rrName.split(".").firstOrNull() ?: return@repeat
                         if (host.isNotBlank() && !host.startsWith("_"))
                             friendly = host.replace("-", " ")
+                    }
+                }
+                33 -> { // SRV: rrName often contains service instance
+                    if (friendly == null) {
+                        val host = rrName.split(".").firstOrNull()?.trim().orEmpty()
+                        if (host.isNotBlank() && !host.startsWith("_")) {
+                            friendly = host
+                        }
                     }
                 }
                 16 -> { // TXT record: key=value hints (mac, id, model, etc.)
@@ -693,12 +742,30 @@ class GhostVpnService : VpnService() {
                 }
             }
         }
-        val base = friendly?.let { name -> service?.let { svc -> "$name [$svc]" } ?: name }
-            ?: return null
+        val base = when {
+            friendly != null -> service?.let { svc -> "$friendly [$svc]" } ?: friendly
+            service != null -> "mDNS responder [$service]"
+            serviceHints.isNotEmpty() -> "mDNS responder [${serviceHints.first()}]"
+            else -> null
+        } ?: return null
         if (txtHints.isEmpty()) return base
         val txtFlat = txtHints.entries.joinToString(";") { "${it.key}=${it.value}" }
         "$base | $txtFlat"
         } catch (_: Exception) { null }
+    }
+
+    private fun extractMdnsService(name: String): String? {
+        val first = name.split(".").firstOrNull()?.trim().orEmpty()
+        if (!first.startsWith("_")) return null
+        return first.removePrefix("_").ifBlank { null }
+    }
+
+    private fun mdnsInfoScore(info: String): Int {
+        var score = 0
+        if (!info.startsWith("mDNS responder [")) score += 3
+        if (info.contains("[") && info.contains("]")) score += 2
+        if (info.contains(" | ")) score += 2
+        return score
     }
 
     /** Parses DNS TXT RDATA (sequence of length-prefixed strings) into key-value pairs. */

@@ -82,11 +82,18 @@ class ScanState {
 /// Riverpod's `ref.watch`.
 class ScanNotifier extends StateNotifier<ScanState> {
   ScanNotifier(ScanLanUseCase _, this._ref) : super(const ScanState()) {
+    VpnBridge.bindDiscoveryStop(_stopFromPreemption);
     _initVpnPermission();
   }
 
   final Ref _ref;
   StreamSubscription<Device>? _sub;
+
+  Future<void> _stopFromPreemption() async {
+    _sub?.cancel();
+    VpnBridge.releaseMode(VpnMode.discovery);
+    state = ScanState(vpnReady: state.vpnReady);
+  }
 
   // ─── VPN permission ────────────────────────────────────────────────────────
 
@@ -107,8 +114,11 @@ class ScanNotifier extends StateNotifier<ScanState> {
 
   // ─── Scan ──────────────────────────────────────────────────────────────────
 
-  Future<void> startScan() async {
-    if (state.isScanning) return;
+  Future<VpnMode?> startScan() async {
+    if (state.isScanning) return null;
+
+    final preemptedMode = await VpnBridge.preemptForStart(VpnMode.discovery);
+    VpnBridge.claimMode(VpnMode.discovery);
 
     // Build the use case with the live vpnReady flag directly — avoids a
     // circular provider dependency.
@@ -118,11 +128,12 @@ class ScanNotifier extends StateNotifier<ScanState> {
 
     final localIp = await useCase.getLocalIp();
     if (localIp == null) {
+      VpnBridge.releaseMode(VpnMode.discovery);
       state = state.copyWith(
         status: ScanStatus.error,
         error: 'Not connected to WiFi',
       );
-      return;
+      return preemptedMode;
     }
 
     state = ScanState(
@@ -149,12 +160,16 @@ class ScanNotifier extends StateNotifier<ScanState> {
         state = state.copyWith(devices: list, scanned: state.scanned + 1);
       },
       onDone: () {
+        VpnBridge.releaseMode(VpnMode.discovery);
         state = state.copyWith(status: ScanStatus.done);
       },
       onError: (Object e) {
+        VpnBridge.releaseMode(VpnMode.discovery);
         state = state.copyWith(status: ScanStatus.error, error: e.toString());
       },
     );
+
+    return preemptedMode;
   }
 
   /// Converts a dotted-decimal IPv4 string to a 32-bit integer for numeric
@@ -170,13 +185,16 @@ class ScanNotifier extends StateNotifier<ScanState> {
 
   void reset() {
     _sub?.cancel();
+    VpnBridge.releaseMode(VpnMode.discovery);
     VpnBridge.stop();
     state = ScanState(vpnReady: state.vpnReady);
   }
 
   @override
   void dispose() {
+    VpnBridge.bindDiscoveryStop(null);
     _sub?.cancel();
+    VpnBridge.releaseMode(VpnMode.discovery);
     super.dispose();
   }
 }
