@@ -9,6 +9,8 @@ class DnsEvent {
     required this.queryType,
     required this.answers,
     required this.dnsServer,
+    required this.queryHex,
+    required this.answerHex,
     required this.latencyMs,
     required this.timestamp,
   });
@@ -24,6 +26,8 @@ class DnsEvent {
           .where((s) => s.isNotEmpty)
           .toList(),
       dnsServer: d['server'] ?? '',
+      queryHex: d['queryHex'] ?? '',
+      answerHex: d['answerHex'] ?? '',
       latencyMs: int.tryParse(d['latencyMs'] ?? '-1') ?? -1,
       timestamp: DateTime.fromMillisecondsSinceEpoch(
         int.tryParse(d['ts'] ?? '0') ?? 0,
@@ -45,6 +49,12 @@ class DnsEvent {
 
   /// IP address of the DNS server that answered the query.
   final String dnsServer;
+
+  /// DNS query raw bytes in hex (truncated at native side).
+  final String queryHex;
+
+  /// DNS response raw bytes in hex (truncated at native side).
+  final String answerHex;
 
   /// Round-trip latency in milliseconds. `-1` means the query timed out.
   final int latencyMs;
@@ -82,6 +92,8 @@ class NetworkFlowEvent {
     this.direction,
     this.latencyMs,
     this.error,
+    this.payloadHex,
+    this.payloadLength,
     required this.length,
     required this.timestamp,
   });
@@ -100,6 +112,8 @@ class NetworkFlowEvent {
       direction: d['direction'],
       latencyMs: int.tryParse(d['latencyMs'] ?? ''),
       error: d['error'],
+      payloadHex: d['payloadHex'],
+      payloadLength: int.tryParse(d['payloadLen'] ?? ''),
       length: int.tryParse(d['len'] ?? '0') ?? 0,
       timestamp: DateTime.fromMillisecondsSinceEpoch(
         int.tryParse(d['ts'] ?? '0') ?? 0,
@@ -131,6 +145,12 @@ class NetworkFlowEvent {
   /// Optional forwarding/processing error marker.
   final String? error;
 
+  /// Packet payload bytes in hex (when emitted by native side).
+  final String? payloadHex;
+
+  /// Payload size in bytes, if provided by native side.
+  final int? payloadLength;
+
   /// IP packet length in bytes.
   final int length;
 
@@ -139,4 +159,10 @@ class NetworkFlowEvent {
   bool get isTcp => protocol == 'TCP';
   bool get isUdp => protocol == 'UDP';
   bool get isIcmp => protocol == 'ICMP';
+
+  int get effectivePayloadLength {
+    if (payloadLength != null) return payloadLength!;
+    final hex = payloadHex ?? '';
+    return hex.length ~/ 2;
+  }
 }

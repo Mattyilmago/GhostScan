@@ -75,6 +75,7 @@ class GhostVpnService : VpnService() {
         private const val TCP_HANDSHAKE_TIMEOUT_MS = 4_000L
         private const val TCP_HALF_CLOSE_TIMEOUT_MS = 3_000L
         private const val UDP_FLOW_EMIT_THROTTLE_MS = 3_000L
+        private const val MAX_EVENT_HEX_BYTES = 256
 
         private val MDNS_SERVICES = listOf(
             "_googlecast._tcp.local",       // Chromecast / Google Home
@@ -134,6 +135,15 @@ class GhostVpnService : VpnService() {
     private val drainScheduled = AtomicBoolean(false)
     private val droppedFlowEvents = AtomicLong(0)
     @Volatile private var lastDiagEmitMs = 0L
+    private val tcpRelayDataInEvents = AtomicLong(0)
+    private val tcpRelayDataOutEvents = AtomicLong(0)
+    private val tcpRelayDataInBytes = AtomicLong(0)
+    private val tcpRelayDataOutBytes = AtomicLong(0)
+    private val tcpRelayReadTimeouts = AtomicLong(0)
+    private val tcpRelayReadEof = AtomicLong(0)
+    private val tcpRelayReadErrors = AtomicLong(0)
+    private val tcpRelayPayloadBeforeConnect = AtomicLong(0)
+    private val tcpRelayConnectErrors = AtomicLong(0)
     private val tcpSessions = ConcurrentHashMap<String, TcpSessionMeta>()
     private val tcpRelays = ConcurrentHashMap<String, TcpRelaySession>()
     private val tcpRelayExec = Executors.newCachedThreadPool()
@@ -949,6 +959,8 @@ class GhostVpnService : VpnService() {
                     6  -> handleCaptureTcp(pkt, len, ihl, srcIp, dstIp, tunOut, false)
                     1  -> emit("flow", mapOf(
                         "proto" to "ICMP", "srcIp" to srcIp, "dstIp" to dstIp,
+                        "payloadHex" to toHexLimited(pkt, ihl, len - ihl),
+                        "payloadLen" to maxOf(0, len - ihl).toString(),
                         "len"   to len.toString(), "ts" to System.currentTimeMillis().toString(),
                     ))
                 }
@@ -964,6 +976,8 @@ class GhostVpnService : VpnService() {
                     6  -> handleCaptureTcp(pkt, len, l4Offset, srcIp, dstIp, tunOut, true)
                     58 -> emit("flow", mapOf(
                         "proto" to "ICMPv6", "srcIp" to srcIp, "dstIp" to dstIp,
+                        "payloadHex" to toHexLimited(pkt, l4Offset, len - l4Offset),
+                        "payloadLen" to maxOf(0, len - l4Offset).toString(),
                         "len"   to len.toString(), "ts" to System.currentTimeMillis().toString(),
                     ))
                 }
@@ -977,11 +991,22 @@ class GhostVpnService : VpnService() {
         l4Offset: Int,
         srcIp: String,
         dstIp: String,
-    ) {
-        if (l4Offset + 14 > len) return
+    ): String {
+        if (l4Offset + 14 > len) return ""
         val sp = ((pkt[l4Offset].toInt()     and 0xFF) shl 8) or (pkt[l4Offset + 1].toInt() and 0xFF)
         val dp = ((pkt[l4Offset + 2].toInt() and 0xFF) shl 8) or (pkt[l4Offset + 3].toInt() and 0xFF)
         val fl = pkt[l4Offset + 13].toInt() and 0xFF
+        val dataOffset = ((pkt[l4Offset + 12].toInt() ushr 4) and 0x0F) * 4
+        val payloadLen = if (dataOffset >= 20 && l4Offset + dataOffset <= len) {
+            len - (l4Offset + dataOffset)
+        } else {
+            0
+        }
+        // Raw TCP flow emission is metadata-only (control/state). Direction-aware
+        // payload bytes are emitted separately from relay paths (out/in). Keeping
+        // payload out here avoids duplicate TCP-DATA events and queue saturation.
+        val payloadHex = ""
+        val payloadLenForRawEvent = 0
         val tcpState = updateTcpSession(srcIp, sp, dstIp, dp, fl)
         emit("flow", mapOf(
             "proto" to "TCP",
@@ -989,9 +1014,12 @@ class GhostVpnService : VpnService() {
             "dstIp" to dstIp, "dstPort" to dp.toString(),
             "flags" to buildTcpFlagsStr(fl),
             "sessionState" to tcpState,
+            "payloadHex" to payloadHex,
+            "payloadLen" to payloadLenForRawEvent.toString(),
             "len"   to len.toString(),
             "ts"    to System.currentTimeMillis().toString(),
         ))
+        return tcpState
     }
 
     private fun handleCaptureTcp(
@@ -1023,7 +1051,7 @@ class GhostVpnService : VpnService() {
 
         val payloadOffset = l4Offset + dataOffset
         val payloadLen = len - payloadOffset
-        val tcpState = updateTcpSession(srcIp, srcPort, dstIp, dstPort, flags)
+        val tcpState = emitTcpFlow(pkt, len, l4Offset, srcIp, dstIp)
         val key = "$srcIp:$srcPort->$dstIp:$dstPort"
         val existingRelay = tcpRelays[key]
         val relay = existingRelay ?: if (syn && !ack) {
@@ -1067,13 +1095,30 @@ class GhostVpnService : VpnService() {
         }
 
         if (payloadLen > 0) {
-            if (relay.connected) {
+            if (!relay.connected) {
+                tcpRelayPayloadBeforeConnect.incrementAndGet()
+            } else {
                 try {
                     relay.socket.getOutputStream().write(pkt, payloadOffset, payloadLen)
                     relay.bytesUp.addAndGet(payloadLen.toLong())
+                    tcpRelayDataOutEvents.incrementAndGet()
+                    tcpRelayDataOutBytes.addAndGet(payloadLen.toLong())
                     relay.pendingUp.addAndGet(payloadLen.toLong())
                     relay.lastSeenMs = System.currentTimeMillis()
                     relay.clientNextSeq = (seqNum + payloadLen.toLong()) and 0xFFFFFFFFL
+                    emit("flow", mapOf(
+                        "proto" to "TCP",
+                        "srcIp" to srcIp,
+                        "srcPort" to srcPort.toString(),
+                        "dstIp" to dstIp,
+                        "dstPort" to dstPort.toString(),
+                        "direction" to "out",
+                        "sessionState" to tcpState,
+                        "payloadHex" to toHexLimited(pkt, payloadOffset, payloadLen),
+                        "payloadLen" to payloadLen.toString(),
+                        "len" to payloadLen.toString(),
+                        "ts" to System.currentTimeMillis().toString(),
+                    ))
                     sendTcpPacketToTun(
                         tunOut = tunOut,
                         isIpv6 = relay.isIpv6,
@@ -1097,6 +1142,8 @@ class GhostVpnService : VpnService() {
                         "direction" to "out",
                         "sessionState" to "RELAY_ERROR",
                         "error" to "socket_write_failed",
+                        "payloadHex" to toHexLimited(pkt, payloadOffset, payloadLen),
+                        "payloadLen" to payloadLen.toString(),
                         "len" to payloadLen.toString(),
                         "ts" to System.currentTimeMillis().toString(),
                     ))
@@ -1192,19 +1239,64 @@ class GhostVpnService : VpnService() {
                     "dstPort" to dstPort.toString(),
                     "direction" to "out",
                     "sessionState" to "RELAY_CONNECTED",
+                    "payloadLen" to "0",
+                    "len" to "0",
+                    "ts" to System.currentTimeMillis().toString(),
+                ))
+
+                // Emit a mirrored inbound control event so the UI also shows
+                // remote -> device direction during TCP session establishment.
+                emit("flow", mapOf(
+                    "proto" to "TCP",
+                    "srcIp" to dstIp,
+                    "srcPort" to dstPort.toString(),
+                    "dstIp" to srcIp,
+                    "dstPort" to srcPort.toString(),
+                    "direction" to "in",
+                    "sessionState" to "ESTABLISHED",
+                    "flags" to "SYN ACK",
+                    "payloadLen" to "0",
                     "len" to "0",
                     "ts" to System.currentTimeMillis().toString(),
                 ))
 
                 val buf = ByteArray(8192)
                 while (running.get() && candidate.connected) {
-                    val n = try { socket.getInputStream().read(buf) } catch (_: Exception) { -1 }
-                    if (n <= 0) break
+                    val n = try {
+                        socket.getInputStream().read(buf)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // No inbound bytes in this window: keep relay alive.
+                        tcpRelayReadTimeouts.incrementAndGet()
+                        continue
+                    } catch (_: Exception) {
+                        tcpRelayReadErrors.incrementAndGet()
+                        -1
+                    }
+                    if (n < 0) {
+                        tcpRelayReadEof.incrementAndGet()
+                        break
+                    }
+                    if (n == 0) continue
                     candidate.bytesDown.addAndGet(n.toLong())
+                    tcpRelayDataInEvents.incrementAndGet()
+                    tcpRelayDataInBytes.addAndGet(n.toLong())
                     candidate.pendingDown.addAndGet(n.toLong())
                     candidate.lastSeenMs = System.currentTimeMillis()
                     candidate.lastServerActivityMs = candidate.lastSeenMs
                     val payload = buf.copyOf(n)
+                    emit("flow", mapOf(
+                        "proto" to "TCP",
+                        "srcIp" to candidate.dstIp,
+                        "srcPort" to candidate.dstPort.toString(),
+                        "dstIp" to candidate.srcIp,
+                        "dstPort" to candidate.srcPort.toString(),
+                        "direction" to "in",
+                        "sessionState" to "RELAY_DATA",
+                        "payloadHex" to toHexLimited(payload, 0, payload.size),
+                        "payloadLen" to n.toString(),
+                        "len" to n.toString(),
+                        "ts" to System.currentTimeMillis().toString(),
+                    ))
                     sendTcpPacketToTun(
                         tunOut = tunOut,
                         isIpv6 = candidate.isIpv6,
@@ -1224,6 +1316,19 @@ class GhostVpnService : VpnService() {
                 maybeEmitRelayMetrics(candidate, force = true)
 
                 candidate.sawServerFin = true
+                emit("flow", mapOf(
+                    "proto" to "TCP",
+                    "srcIp" to candidate.dstIp,
+                    "srcPort" to candidate.dstPort.toString(),
+                    "dstIp" to candidate.srcIp,
+                    "dstPort" to candidate.srcPort.toString(),
+                    "direction" to "in",
+                    "sessionState" to "FIN_WAIT",
+                    "flags" to "FIN ACK",
+                    "payloadLen" to "0",
+                    "len" to "0",
+                    "ts" to System.currentTimeMillis().toString(),
+                ))
                 sendTcpPacketToTun(
                     tunOut = tunOut,
                     isIpv6 = candidate.isIpv6,
@@ -1238,6 +1343,7 @@ class GhostVpnService : VpnService() {
                 )
                 candidate.serverNextSeq = (candidate.serverNextSeq + 1L) and 0xFFFFFFFFL
             } catch (_: Exception) {
+                tcpRelayConnectErrors.incrementAndGet()
                 emit("flow", mapOf(
                     "proto" to "TCP",
                     "srcIp" to srcIp,
@@ -1405,6 +1511,8 @@ class GhostVpnService : VpnService() {
                         "dstIp"   to dstIp,
                         "dstPort" to dstPort.toString(),
                         "direction" to "out",
+                        "payloadHex" to toHexLimited(payload, 0, payload.size),
+                        "payloadLen" to payload.size.toString(),
                         "len"     to payload.size.toString(),
                         "ts"      to startMs.toString(),
                     ))
@@ -1423,8 +1531,20 @@ class GhostVpnService : VpnService() {
                     payload = resp,
                 )
                 synchronized(tunOutLock) { tunOut.write(backPacket) }
-                // response direction is intentionally not emitted separately;
-                // the outgoing event already represents this exchange.
+                if (shouldEmit) {
+                    emit("flow", mapOf(
+                        "proto"   to "UDP",
+                        "srcIp"   to (rpkt.address.hostAddress ?: dstIp),
+                        "srcPort" to rpkt.port.toString(),
+                        "dstIp"   to srcIp,
+                        "dstPort" to srcPort.toString(),
+                        "direction" to "in",
+                        "payloadHex" to toHexLimited(resp, 0, resp.size),
+                        "payloadLen" to resp.size.toString(),
+                        "len"     to resp.size.toString(),
+                        "ts"      to System.currentTimeMillis().toString(),
+                    ))
+                }
             }
         } catch (_: Exception) {
             // Emit error only once per throttle window to avoid flooding
@@ -1437,6 +1557,8 @@ class GhostVpnService : VpnService() {
                     "dstPort" to dstPort.toString(),
                     "direction" to "out",
                     "error"   to "timeout_or_send_error",
+                    "payloadHex" to toHexLimited(payload, 0, payload.size),
+                    "payloadLen" to payload.size.toString(),
                     "len"     to payload.size.toString(),
                     "ts"      to startMs.toString(),
                 ))
@@ -1540,6 +1662,8 @@ class GhostVpnService : VpnService() {
                 "qtype"     to qtype,
                 "answers"   to answers,
                 "server"    to dnsServer,
+                "queryHex"  to toHexLimited(dnsBytes, 0, dnsBytes.size),
+                "answerHex" to toHexLimited(resp, 0, resp.size),
                 "latencyMs" to (System.currentTimeMillis() - startMs).toString(),
                 "ts"        to startMs.toString(),
             ))
@@ -1551,10 +1675,24 @@ class GhostVpnService : VpnService() {
                 "qtype"     to qtype,
                 "answers"   to "",
                 "server"    to dnsServer,
+                "queryHex"  to toHexLimited(dnsBytes, 0, dnsBytes.size),
+                "answerHex" to "",
                 "latencyMs" to "-1",
                 "ts"        to startMs.toString(),
             ))
         }
+    }
+
+    private fun toHexLimited(data: ByteArray, offset: Int, length: Int): String {
+        if (length <= 0 || offset < 0 || offset >= data.size) return ""
+        val safeLen = minOf(length, data.size - offset, MAX_EVENT_HEX_BYTES)
+        val out = StringBuilder(safeLen * 2)
+        for (i in 0 until safeLen) {
+            val v = data[offset + i].toInt() and 0xFF
+            out.append("0123456789abcdef"[v ushr 4])
+            out.append("0123456789abcdef"[v and 0x0F])
+        }
+        return out.toString()
     }
 
     /** Extracts the QNAME from the first DNS question section. */
@@ -1967,6 +2105,15 @@ class GhostVpnService : VpnService() {
                             "queueSize" to eventQueueSize.get().toString(),
                             "flowDropped" to droppedFlowEvents.get().toString(),
                             "activeRelays" to tcpRelays.size.toString(),
+                            "tcpRelayDataInEvents" to tcpRelayDataInEvents.get().toString(),
+                            "tcpRelayDataOutEvents" to tcpRelayDataOutEvents.get().toString(),
+                            "tcpRelayDataInBytes" to tcpRelayDataInBytes.get().toString(),
+                            "tcpRelayDataOutBytes" to tcpRelayDataOutBytes.get().toString(),
+                            "tcpRelayReadTimeouts" to tcpRelayReadTimeouts.get().toString(),
+                            "tcpRelayReadEof" to tcpRelayReadEof.get().toString(),
+                            "tcpRelayReadErrors" to tcpRelayReadErrors.get().toString(),
+                            "tcpRelayPayloadBeforeConnect" to tcpRelayPayloadBeforeConnect.get().toString(),
+                            "tcpRelayConnectErrors" to tcpRelayConnectErrors.get().toString(),
                             "running" to running.get().toString(),
                             "sessionId" to activeSessionId.toString(),
                             "mode" to activeMode,
@@ -2016,6 +2163,15 @@ class GhostVpnService : VpnService() {
         drainScheduled.set(false)
         clearEventQueue()
         droppedFlowEvents.set(0)
+        tcpRelayDataInEvents.set(0)
+        tcpRelayDataOutEvents.set(0)
+        tcpRelayDataInBytes.set(0)
+        tcpRelayDataOutBytes.set(0)
+        tcpRelayReadTimeouts.set(0)
+        tcpRelayReadEof.set(0)
+        tcpRelayReadErrors.set(0)
+        tcpRelayPayloadBeforeConnect.set(0)
+        tcpRelayConnectErrors.set(0)
         lastDiagEmitMs = 0L
         try { tun?.close() } catch (_: Exception) {}
         tun = null
